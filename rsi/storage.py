@@ -62,25 +62,34 @@ def write(path, data, locked=False):
 
 
 class Ledger:
-    def __init__(self, path, limit):
-        if type(limit) is not int or limit <= 0:
+    def __init__(self, path, limit=None):
+        if limit is not None and (type(limit) is not int or limit <= 0):
             raise ValueError("positive budget required")
         self.limit = limit
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS calls (
             k TEXT PRIMARY KEY, stage TEXT, request TEXT, response TEXT,
-            input INT, output INT, cached INT, model TEXT, request_id TEXT)""")
+            input INT, output INT, cached INT, model TEXT, request_id TEXT, reasoning INT)""")
+        if "reasoning" not in {r[1] for r in self.db.execute("PRAGMA table_info(calls)")}:
+            self.db.execute("ALTER TABLE calls ADD COLUMN reasoning INT")
         self.db.commit()
 
     @property
     def total(self):
         return self.db.execute("SELECT coalesce(sum(input+output),0) FROM calls").fetchone()[0]
 
+    @property
+    def exhausted(self):
+        return self.limit is not None and self.total >= self.limit
+
     def usage(self):
-        rows = self.db.execute("""SELECT stage,count(*),sum(input),sum(output),sum(cached)
+        # Both cached and reasoning are subsets, already counted in input and output.
+        rows = self.db.execute("""SELECT stage,count(*),sum(input),sum(output),sum(cached),
+             CASE WHEN count(reasoning)=count(*) THEN sum(reasoning) END
              FROM calls WHERE input IS NOT NULL GROUP BY stage""")
         return {
-            s: dict(calls=n, input=i, output=o, cached=c, tokens=i + o) for s, n, i, o, c in rows
+            s: dict(calls=n, input=i, output=o, cached=c, reasoning=r, tokens=i + o)
+            for s, n, i, o, c, r in rows
         }
 
     def pending(self):
@@ -99,7 +108,7 @@ class Ledger:
     def start(self, k, stage, request):
         if self.pending():
             raise RuntimeError("Unconfirmed API usage, see pending calls")
-        if self.total >= self.limit:
+        if self.exhausted:
             raise BudgetStop
         with self.db:
             self.db.execute(
@@ -119,11 +128,14 @@ class Ledger:
         )
         if any(type(x) is not int or x < 0 for x in (i, o, c)) or c > i or i + o == 0:
             raise ValueError("invalid token usage")
+        reasoning = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if reasoning is not None and (type(reasoning) is not int or not 0 <= reasoning <= o):
+            raise ValueError("invalid reasoning token usage")
         with self.db:
             row = self.db.execute(
-                """UPDATE calls SET response=?,input=?,output=?,cached=?,model=?,request_id=?
+                """UPDATE calls SET response=?,input=?,output=?,cached=?,model=?,request_id=?,reasoning=?
                     WHERE k=? AND input IS NULL""",
-                (encode(reply), i, o, c, reply.get("model"), reply.get("id"), k),
+                (encode(reply), i, o, c, reply.get("model"), reply.get("id"), reasoning, k),
             )
             if row.rowcount != 1:
                 raise RuntimeError("unregistered or already charged call")

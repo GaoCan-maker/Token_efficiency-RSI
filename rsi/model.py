@@ -7,6 +7,9 @@ from .storage import BudgetStop, encode
 
 URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
+THINKING = "enabled"
+REASONING_EFFORT = "high"
+MAX_COMPLETION_TOKENS = 8192
 
 
 class Client:
@@ -35,19 +38,22 @@ class Client:
             "model": MODEL,
             "messages": messages,
             "stream": False,
-            "thinking": {"type": "disabled"},
-            "max_tokens": 8192,
+            "thinking": {"type": THINKING},
+            "reasoning_effort": REASONING_EFFORT,
+            "max_tokens": MAX_COMPLETION_TOKENS,
         }
         if structured:
             req["response_format"] = {"type": "json_object"}
         saved = self.ledger.recorded(key, req)
         if saved is not None:
             return saved
-        # Conservative preflight. Actual billing always comes from provider usage.
-        remaining = self.ledger.limit - self.ledger.total
-        allowance = remaining - len(encode(messages).encode()) - 64 * len(messages) - 256
-        if allowance < 512:
-            raise BudgetStop
+        # Only independent post-search jobs have a spend ceiling. Search always meters usage.
+        allowance = MAX_COMPLETION_TOKENS
+        if self.ledger.limit is not None:
+            remaining = self.ledger.limit - self.ledger.total
+            allowance = remaining - len(encode(messages).encode()) - 64 * len(messages) - 256
+            if allowance < 512:
+                raise BudgetStop
         self.ledger.start(key, stage, req)
         try:
             result = self.transport(key, {**req, "max_tokens": min(req["max_tokens"], allowance)})
@@ -64,6 +70,10 @@ class Client:
             ):
                 self.ledger.cancel_unbilled(key)
             raise
+        # This client never sends native tools. Only the final content is needed for replay.
+        for choice in result.get("choices", []):
+            if isinstance(choice.get("message"), dict):
+                choice["message"].pop("reasoning_content", None)
         self.ledger.finish(key, result)
         return result
 

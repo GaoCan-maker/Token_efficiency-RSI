@@ -12,7 +12,7 @@ from rsi.edits import edits, request
 from rsi.model import Client
 from rsi.sampling import design, draw, estimate, improved, should_complete
 from rsi.search import edit_context, overlap
-from rsi.storage import Ledger, read
+from rsi.storage import BudgetStop, Ledger, read
 
 
 def cfg(method="ours", **kw):
@@ -22,7 +22,7 @@ def cfg(method="ours", **kw):
             method=method,
             repeats=1,
             batch_size=8,
-            budget=1_000_000,
+            budget=None,
             rounds=10,
             seed=42,
         )
@@ -106,11 +106,11 @@ class Search(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_search(self.root, cfg(seed=7))
 
-    def test_budget_and_retry_accounting(self):
-        o = run_search(self.root, cfg(budget=26000))
-        self.assertEqual(o["version"], "H0")
-        self.assertEqual(o["reason"], "budget")
-        self.assertLessEqual(o["tokens"], 26000)
+    def test_post_search_budget_and_retry_accounting(self):
+        with self.assertRaises(ValueError):
+            run_search(self.root, cfg(budget=26000))
+        with self.assertRaises(BudgetStop):
+            Client(Ledger(":memory:", 500), demo.reply).call("post", "heldout", [])
         ledger = Ledger(":memory:", 10000)
         c = Client(ledger, demo.reply)
         a = c.call("a", "task", [])
@@ -135,7 +135,7 @@ class Search(unittest.TestCase):
             run_search(self.root, cfg(), interrupted)
         with self.assertRaises(RuntimeError):
             run_search(self.root, cfg())
-        db = Ledger(self.root / "ledger.sqlite", 1000000)
+        db = Ledger(self.root / "ledger.sqlite")
         self.assertEqual(db.total, 6 * 2250)
         db.cancel_unbilled(db.pending()[0])
         out = run_search(self.root, cfg())

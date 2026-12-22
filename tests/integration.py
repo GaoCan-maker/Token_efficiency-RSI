@@ -30,13 +30,19 @@ class ToyDocker(Benchmark):
 
 
 def respond(key, body):
-    assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+    assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "enabled"}
+    assert body["reasoning_effort"] == "high"
+    usage = dict(
+        prompt_tokens=42,
+        completion_tokens=20,
+        prompt_cache_hit_tokens=14,
+        completion_tokens_details=dict(reasoning_tokens=8),
+        total_tokens=62,
+    )
     if "response_format" in body:
         if "/propose/" not in key:
             simulated = demo.reply(key, body)
-            simulated["usage"] = dict(
-                prompt_tokens=42, completion_tokens=20, prompt_cache_hit_tokens=14, total_tokens=62
-            )
+            simulated["usage"] = usage
             return simulated
         data = json.loads(body["messages"][1]["content"])
         if not data["reads"]:
@@ -75,19 +81,21 @@ def respond(key, body):
         model=body["model"],
         object="chat.completion",
         choices=[
-            dict(index=0, message=dict(role="assistant", content=encode(obj)), finish_reason="stop")
+            dict(
+                index=0,
+                message=dict(role="assistant", content=encode(obj), reasoning_content="fixture"),
+                finish_reason="stop",
+            )
         ],
-        usage=dict(
-            prompt_tokens=42, completion_tokens=20, prompt_cache_hit_tokens=14, total_tokens=62
-        ),
+        usage=usage,
     )
 
 
 def run(method):
     dest = Path(tempfile.mkdtemp(prefix="loop-" + method + "-", dir="smoke"))
     print("Testing", method, dest, flush=True)
-    cfg = dict(method=method, repeats=1, rounds=1, batch_size=8, seed=42)
-    ledger = Ledger(dest / "bill.sqlite", 1000000)
+    cfg = dict(method=method, repeats=1, rounds=2 if method == "ahe" else 1, batch_size=8, seed=42)
+    ledger = Ledger(dest / "bill.sqlite")
     client = Client(ledger, respond)
     seed = Path("harnesses/H0/agent_impl")
     assert tree(seed) == read("locks/seed.json")["sha256"]
@@ -96,6 +104,8 @@ def run(method):
     assert final["version"] == "v0001" and final["search_score"] == 1, final
     assert driver.measured("H0")[TASK][0]["reward"] == 0
     assert final["tokens"] == 62 * sum(v["calls"] for v in final["usage"].values())
+    assert all(v["reasoning"] == 8 * v["calls"] for v in final["usage"].values())
+    assert final["rounds"] == cfg["rounds"] and final["candidate_rounds"] == 1
     assert tree(seed) == read("locks/seed.json")["sha256"]
     assert final["sha256"] == tree(dest / "frozen/v0001/agent_impl")
     assert not ledger.pending()

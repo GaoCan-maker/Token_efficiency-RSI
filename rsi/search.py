@@ -8,6 +8,8 @@ from .model import InvalidAction
 from .sampling import design, draw, estimate, improved, should_complete
 from .storage import BudgetStop, encode, read, slug, tree, write
 
+MAX_ROUNDS = 10
+
 PREDICT = """Estimate the probability that a harness edit changes the binary outcome on each task.
 A previous failure can become success. A previous success can regress. Look at executed lines,
 the task goal, command history and tool errors. Estimate changes, not probability of success.
@@ -60,6 +62,7 @@ def brief(rows):
 
 class Run:
     stop_reason = "stagnation"
+    count_initial = False
 
     def __init__(self, directory, config, client, executor, seed):
         self.root = directory
@@ -94,7 +97,7 @@ class Run:
                 d.mkdir(parents=True, exist_ok=True)
                 p = d / "receipt.json"
                 if not p.exists():
-                    if self.ledger.total >= self.ledger.limit:
+                    if self.ledger.exhausted:
                         raise BudgetStop
                     key = f"{version}/{i}/{rep}"
                     t = self.executor.run(base, i, d, key, stage)
@@ -197,7 +200,7 @@ class Run:
     def finish(self, reason):
         s = self.state
         if not s["completed"]:
-            raise RuntimeError("No fully measured H0. Budget too small for initialization.")
+            raise RuntimeError("No fully measured H0.")
         best = s["best"]
         path = self.versions.path(best)
         frozen = Versions(self.root / "frozen")
@@ -207,6 +210,9 @@ class Run:
             sha256=tree(path),
             reason=reason,
             rounds=s["round"],
+            round_limit=self.cfg["rounds"],
+            initial_counts_as_round=self.count_initial,
+            candidate_rounds=len(s["history"]),
             search_score=sum(scores(self.measured(best)).values()) / len(self.tasks),
             tokens=self.ledger.total,
             usage=self.ledger.usage(),
@@ -216,6 +222,10 @@ class Run:
         return final
 
     def start(self):
+        if self.ledger.limit is not None:
+            raise ValueError("search uses a round limit, not a token limit")
+        if not 1 <= self.cfg["rounds"] <= MAX_ROUNDS:
+            raise ValueError(f"expected 1..{MAX_ROUNDS} rounds")
         if (self.root / "final.json").exists():
             return read(self.root / "final.json")
         if self.ledger.pending():
@@ -229,15 +239,19 @@ class Run:
                     raise RuntimeError("no measured initial cost")
                 self.checkpoint(
                     self.state
-                    | dict(completed=["H0"], c0=cost(rows), accepted_at=self.ledger.total)
+                    | dict(
+                        completed=["H0"],
+                        round=int(self.count_initial),
+                        c0=cost(rows),
+                        accepted_at=self.ledger.total,
+                    )
                 )
             while self.state["round"] < self.cfg["rounds"]:
                 if self.should_stop():
                     return self.finish(self.stop_reason)
-                if self.ledger.total >= self.ledger.limit:
-                    raise BudgetStop
                 num = self.state["round"] + 1
-                v = f"v{num:04}"
+                # AHE evaluates H0 in round one. Candidate numbering always starts at v0001.
+                v = f"v{num - int(self.count_initial):04}"
                 try:
                     event = self.step(v)
                 except InvalidAction as e:
@@ -255,8 +269,6 @@ class Run:
                 if self.should_stop():
                     return self.finish(self.stop_reason)
             return self.finish("round_limit")
-        except BudgetStop:
-            return self.finish("budget")
         finally:
             write(
                 self.root / "usage.json",

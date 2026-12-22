@@ -1,4 +1,4 @@
-"""Plan by default. Real execution requires --execute, a budget and a server credential."""
+"""Preview by default. Evolution is round-limited. Only post-search jobs use a token cap."""
 
 import argparse
 import fcntl
@@ -7,8 +7,8 @@ from pathlib import Path
 
 from . import demo
 from .baselines import AHE, MetaHarness
-from .model import MODEL, URL, Client
-from .search import Run, Serial, brief, scores
+from .model import MODEL, REASONING_EFFORT, THINKING, URL, Client
+from .search import MAX_ROUNDS, Run, Serial, brief, scores
 from .storage import Ledger, encode, fingerprint, read, slug, tree, write
 
 METHODS = {
@@ -21,24 +21,35 @@ METHODS = {
 }
 
 
+def search_settings(method, rounds, repeats):
+    if type(rounds) is not int or not 1 <= rounds <= MAX_ROUNDS:
+        raise ValueError(f"expected 1..{MAX_ROUNDS} rounds")
+    initial = METHODS[method].count_initial
+    return dict(
+        method=method,
+        rounds=rounds,
+        initial_counts_as_round=initial,
+        max_candidates=rounds - int(initial),
+        repeats=repeats,
+        budget=None,
+        model=MODEL,
+        endpoint=URL,
+        thinking=THINKING,
+        reasoning_effort=REASONING_EFFORT,
+    )
+
+
 def config(args):
     repeats = args.repeats or (2 if args.method in ("ahe", "meta") else 1)
     if args.method in ("ours", "no-stop", "full", "random") and repeats != 1:
         raise ValueError("Serial policies require one execution per task")
-    if min(args.rounds, args.batch_size, repeats, args.budget) > 0 and 1 <= args.batch_size <= 32:
-        return dict(
-            method=args.method,
-            rounds=args.rounds,
-            repeats=repeats,
-            seed=args.seed,
-            batch_size=args.batch_size,
-            budget=args.budget,
-            model=MODEL,
-            endpoint=URL,
-            thinking="disabled",
-            mode="demo" if args.demo else "real",
-        )
-    raise ValueError("Invalid settings")
+    if not 1 <= args.batch_size <= 32:
+        raise ValueError("batch size must be in 1..32")
+    return search_settings(args.method, args.rounds, repeats) | dict(
+        seed=args.seed,
+        batch_size=args.batch_size,
+        mode="demo" if args.demo else "real",
+    )
 
 
 def lock_file(root):
@@ -61,8 +72,11 @@ def build_id():
 
 
 def run_search(root, cfg, transport=None, retry=False):
+    if cfg.get("budget") is not None:
+        raise ValueError("search uses --rounds. Token budgets apply only to assess and audit")
+    cfg = cfg | search_settings(cfg["method"], cfg["rounds"], cfg["repeats"])
     with lock_file(root):
-        ledger = Ledger(root / "ledger.sqlite", cfg["budget"])
+        ledger = Ledger(root / "ledger.sqlite")
         if cfg["mode"] == "demo":
             client = Client(ledger, transport or demo.reply)
             backend = demo.Fixture(client)
@@ -103,6 +117,8 @@ def assess(root, args):
                 budget=args.budget,
                 runner=build_id(),
                 model=MODEL,
+                thinking=THINKING,
+                reasoning_effort=REASONING_EFFORT,
             ),
             locked=True,
         )
@@ -149,6 +165,8 @@ def run_audit(root, args):
                 config_hash=fingerprint(cfg),
                 state_hash=fingerprint(read(root / "state.json")),
                 budget=args.budget,
+                thinking=THINKING,
+                reasoning_effort=REASONING_EFFORT,
             ),
             locked=True,
         )
@@ -169,8 +187,16 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("method", choices=[*METHODS, "assess", "audit"])
     p.add_argument("--run", type=slug, required=True)
-    p.add_argument("--rounds", type=int, default=10)
-    p.add_argument("--budget", type=int, help="Total input (including cache) plus output tokens")
+    p.add_argument(
+        "--rounds",
+        type=int,
+        default=MAX_ROUNDS,
+        choices=range(1, MAX_ROUNDS + 1),
+        help="Evolution rounds (default 10). AHE counts the initial evaluation as round 1.",
+    )
+    p.add_argument(
+        "--budget", type=int, help="Only for assess/audit: total input plus output tokens"
+    )
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--repeats", type=int, choices=[1, 2])
@@ -185,27 +211,28 @@ def main():
         p.error("only assess requires --split. Audit and assess accept frozen real runs only")
     if args.method in ("assess", "audit") and args.repeats == 2:
         p.error("evaluation and audit use one trial per task")
-    if args.execute and (not args.budget or args.budget <= 0):
-        p.error("set --budget explicitly")
-    if args.budget is None:
-        args.budget = 1000000 if args.demo else 1
+    search = args.method in METHODS
+    if search and args.budget is not None:
+        p.error("evolution uses --rounds. --budget is only accepted for assess and audit")
+    if not search and (
+        (args.execute and args.budget is None) or (args.budget is not None and args.budget <= 0)
+    ):
+        p.error("assess and audit require a positive --budget for execution")
     root = Path("runs/demo" if args.demo else "runs/evolution") / args.run
-    cfg = config(args)
-    if not (args.execute or args.demo):
-        print(
-            encode(
-                dict(
-                    mode="preview",
-                    method=args.method,
-                    model=MODEL,
-                    thinking="disabled",
-                    run=str(root),
-                    split=args.split or "tb89",
-                    repeats=cfg["repeats"],
-                    budget=args.budget if args.budget != 1 else None,
-                )
-            )
+    cfg = (
+        config(args)
+        if search
+        else dict(
+            method=args.method,
+            model=MODEL,
+            thinking=THINKING,
+            reasoning_effort=REASONING_EFFORT,
+            repeats=1,
+            budget=args.budget,
         )
+    )
+    if not (args.execute or args.demo):
+        print(encode(cfg | dict(mode="preview", run=str(root), split=args.split or "tb89")))
         return
     if args.execute and not os.environ.get("DEEPSEEK_API_KEY"):
         p.error("DEEPSEEK_API_KEY not set")

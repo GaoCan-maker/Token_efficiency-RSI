@@ -68,7 +68,7 @@ class Baselines(unittest.TestCase):
                     )
             return demo.reply(k, body)
 
-        config = cfg("ahe", rounds=3, repeats=2)
+        config = cfg("ahe", rounds=4, repeats=2)
         o = run_search(self.root, config, checked)
         self.assertEqual(o["usage"]["diagnose"]["calls"], 7)
         self.assertEqual(o["usage"]["full"]["calls"], 60)
@@ -77,17 +77,27 @@ class Baselines(unittest.TestCase):
         self.assertTrue(read(self.root / "analysis/v0003/change_manifest.json")["review"])
         self.assertEqual(run_search(self.root, config, lambda *_: self.fail("reissued")), o)
 
-    def test_ahe_target(self):
+    def test_ahe_fixed_horizon_at_95_percent(self):
         original = demo.Fixture.run
+        init = demo.Fixture.__init__
 
-        def perfect(*args):
-            return original(*args) | dict(reward=1)
+        def twenty(obj, client):
+            init(obj, client)
+            obj.tasks = [f"toy-{i:02}" for i in range(20)]
 
-        with patch.object(demo.Fixture, "run", perfect):
-            o = run_search(self.root, cfg("ahe"))
-        self.assertEqual(o["reason"], "target_pass_rate")
-        self.assertEqual(o["rounds"], 0)
-        self.assertEqual(set(o["usage"]), {"initial"})
+        def near_perfect(obj, base, i, *rest):
+            return original(obj, base, i, *rest) | dict(reward=int(i != "toy-09"))
+
+        with (
+            patch.object(demo.Fixture, "run", near_perfect),
+            patch.object(demo.Fixture, "__init__", twenty),
+        ):
+            o = run_search(self.root, cfg("ahe", rounds=3))
+        self.assertEqual(o["reason"], "round_limit")
+        self.assertEqual(o["rounds"], 3)
+        self.assertEqual(o["candidate_rounds"], 2)
+        self.assertEqual(o["search_score"], 0.95)
+        self.assertEqual(o["usage"]["full"]["calls"], 40)
 
     def test_ahe_attribution(self):
         d = transition(

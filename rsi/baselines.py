@@ -213,10 +213,9 @@ def trace_digest(path):
 
 
 class AHE(Run):
-    stop_reason = "target_pass_rate"
-
-    def should_stop(self):
-        return mean(scores(self.measured(self.state["current"])).values()) >= 0.95
+    # AHE Algorithm 1 rolls out H_(t-1) at iteration t, starting with H0.
+    # The TB2 experiment has a fixed horizon, independent of the configurable repo target.
+    count_initial = True
 
     def diagnose(self, current, rows):
         overview, view = {}, {}
@@ -300,7 +299,8 @@ class AHE(Run):
         folder = self.root / "analysis" / v
         # Record predictions before observing the new rollouts.
         manifest = dict(
-            iteration=s["round"] + 1,
+            iteration=s["round"],
+            evaluated_at=s["round"] + 1,
             parent=current,
             version=v,
             changes=changes,

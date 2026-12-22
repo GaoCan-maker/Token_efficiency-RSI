@@ -90,6 +90,11 @@ def reply(key, body):
     return {
         "model": "offline-fixture",
         "id": key,
-        "usage": dict(prompt_tokens=n, completion_tokens=50, prompt_cache_hit_tokens=30),
+        "usage": dict(
+            prompt_tokens=n,
+            completion_tokens=50,
+            prompt_cache_hit_tokens=30,
+            completion_tokens_details=dict(reasoning_tokens=20),
+        ),
         "choices": [{"message": {"role": "assistant", "content": encode(obj)}}],
     }

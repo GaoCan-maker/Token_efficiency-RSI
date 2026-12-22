@@ -14,6 +14,7 @@ from rsi.storage import Ledger, encode
 
 def local(key, req):
     assert req["model"] == "deepseek-flash"
+    assert req["thinking"] == {"type": "enabled"} and req["reasoning_effort"] == "high"
     content = encode(
         dict(
             analysis="local",
