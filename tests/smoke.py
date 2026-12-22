@@ -4,7 +4,7 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from infra.staging import offline_copy
+from infra.grading import terminal_config
 from rsi.benchmark import Job, run_trial
 from rsi.bridge import validate
 from rsi.edits import Versions
@@ -41,10 +41,9 @@ def run(kind):
     assert source.is_dir()
     base = Path("harnesses/H0/agent_impl")
     if kind == "separate":
-        source = offline_copy(source, Path(".tmp").resolve())
         env = {"import_path": "infra.runtime:OfflineDocker"}
     else:
-        env = {"type": "docker", "force_build": True}
+        env, _ = terminal_config()
     dest = Path(tempfile.mkdtemp(prefix="isolated-", dir="smoke"))
     print("Fixture", kind, dest, flush=True)
     ledger = Ledger(dest / "bill.sqlite", 1000000)

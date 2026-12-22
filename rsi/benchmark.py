@@ -5,6 +5,7 @@ import re
 import shutil
 from pathlib import Path
 
+from infra.cleanup import reap_abandoned, trial_resources
 from infra.grading import dependency_failure, terminal_config, terminal_pool_config
 from infra.staging import offline_copy
 
@@ -102,8 +103,13 @@ class Job:
 
 
 async def run_trial(job, source, env, v):
-    import uuid
+    with trial_resources() as folder:
+        if env.get("import_path") == "infra.runtime:OfflineDocker":
+            source = offline_copy(source, folder)
+        return await _trial(job, source, env, v, folder.name)
 
+
+async def _trial(job, source, env, v, name):
     from harbor.models.trial.config import TrialConfig
     from harbor.trial.trial import Trial
 
@@ -111,7 +117,7 @@ async def run_trial(job, source, env, v):
 
     tc = TrialConfig(
         task={"path": source},
-        trial_name="he-" + uuid.uuid4().hex[:16],
+        trial_name=name,
         trials_dir=job.dir.resolve(),
         agent={"import_path": "rsi.bridge:IsolatedTerminus", "model_name": "openai/" + MODEL},
         environment=env,
@@ -144,6 +150,7 @@ class Benchmark:
         validate(base)
 
     def __init__(self, client, split="tb89", retry=False):
+        reap_abandoned()
         self.client, self.split, self.retry = client, split, retry
         self.tasks = locked_tasks(split)
         if split == "deep113":
@@ -159,8 +166,6 @@ class Benchmark:
         src = Path(self.tasks[i]["path"]).resolve()
         if tree(src) != self.tasks[i]["sha256"]:
             raise ValueError("changed task")
-        if self.split == "deep113":
-            src = offline_copy(src, Path(".tmp").resolve())
         attempt = len(list(d.glob("attempt-*")))
         if attempt and not self.retry:
             raise RuntimeError(f"Inspect interrupted trial {d} before using --retry-invalid")

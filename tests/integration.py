@@ -7,6 +7,7 @@ import json
 import tempfile
 from pathlib import Path
 
+from infra.grading import terminal_config
 from rsi import demo
 from rsi.__main__ import METHODS
 from rsi.benchmark import Benchmark
@@ -26,7 +27,7 @@ class ToyDocker(Benchmark):
         path = Path(__file__).resolve().parent / "fixtures" / TASK
         assert path.is_dir()
         self.tasks = {TASK: dict(path=str(path), sha256=tree(path))}
-        self.env, self.verifier = {"type": "docker", "force_build": True}, {}
+        self.env, self.verifier = terminal_config()
 
 
 def respond(key, body):

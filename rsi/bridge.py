@@ -12,6 +12,7 @@ from pathlib import Path
 
 from harbor.agents.base import BaseAgent
 
+from infra.cleanup import trial_resources, worker_label
 from infra.runtime import ensure_tmux
 
 from .model import InvalidAction
@@ -29,6 +30,8 @@ def command(name, source):
         "docker",
         "run",
         "--rm",
+        "--label",
+        worker_label(),
         "--pull=never",
         "--name",
         name,
@@ -79,7 +82,7 @@ def validate(source):
     """Exercise import and constructor without providing a task, network or API."""
     name = "rsi-validate-" + uuid.uuid4().hex[:16]
     dest = source.parent / "preflight.log"
-    with dest.open("wb") as log:
+    with trial_resources(), dest.open("wb") as log:
         try:
             result = subprocess.run(
                 command(name, source) + ["--validate"],

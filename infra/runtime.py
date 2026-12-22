@@ -6,6 +6,9 @@ from pathlib import Path
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.models.task.config import NetworkMode
 
+from .cleanup import register_project
+from .images import shared_image
+
 ROOT = Path.cwd()
 
 
@@ -34,8 +37,34 @@ tmux -V""",
             raise RuntimeError("offline tmux preparation failed: " + str(r.stdout)[:500])
 
 
+class TerminalDocker(DockerEnvironment):
+    """Run each terminal attempt in a fresh Compose project on the same local image."""
+
+    async def start(self, force_build: bool):
+        register_project(self.session_id)
+        if self._environment_docker_compose_path.exists() or self.extra_docker_compose_paths:
+            raise ValueError("shared terminal images require a single Dockerfile environment")
+        tag, self.shared_image_id = await shared_image(self.environment_dir)
+        self.task_env_config = self.task_env_config.model_copy(update={"docker_image": tag})
+        self._env_vars.prebuilt_image_name = tag
+        await super().start(force_build=False)
+
+    async def _run_docker_compose_command(self, command, *args, **kwargs):
+        if command[:1] == ["up"]:
+            command = ["up", "--no-build", "--pull", "never", *command[1:]]
+        if command[:1] == ["down"] and "--rmi" in command:
+            command = list(command)
+            pos = command.index("--rmi")
+            del command[pos : pos + 2]
+        return await super()._run_docker_compose_command(command, *args, **kwargs)
+
+
 class OfflineDocker(DockerEnvironment):
     """Fixed no-network for all DeepSWE phases, including the fresh verifier."""
+
+    async def start(self, force_build: bool):
+        register_project(self.session_id)
+        await super().start(force_build=force_build)
 
     @staticmethod
     def _requires_egress_control(**kwargs):

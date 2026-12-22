@@ -10,8 +10,8 @@ def terminal_config():
     if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
         raise ValueError("uv cache checksum mismatch")
     env = {
-        "type": "docker",
-        "force_build": True,
+        "import_path": "infra.runtime:TerminalDocker",
+        "delete": True,
         "mounts": [
             {
                 "type": "bind",
@@ -60,8 +60,8 @@ def terminal_pool_config():
             raise ValueError(f"uv {version} cache checksum mismatch")
     return (
         {
-            "type": "docker",
-            "force_build": True,
+            "import_path": "infra.runtime:TerminalDocker",
+            "delete": True,
             "mounts": [
                 {
                     "type": "bind",
