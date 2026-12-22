@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import sysconfig
 import uuid
@@ -13,6 +14,7 @@ from harbor.agents.base import BaseAgent
 
 from infra.runtime import ensure_tmux
 
+from .model import InvalidAction
 from .storage import encode, read, write
 
 ACTIVE = ContextVar("active_trial")
@@ -71,6 +73,29 @@ def command(name, source):
         "-u",
         "/worker.py",
     ]
+
+
+def validate(source):
+    """Exercise import and constructor without providing a task, network or API."""
+    name = "rsi-validate-" + uuid.uuid4().hex[:16]
+    dest = source.parent / "preflight.log"
+    with dest.open("wb") as log:
+        try:
+            result = subprocess.run(
+                command(name, source) + ["--validate"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                timeout=90,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
+            raise InvalidAction("candidate import timed out") from exc
+    if result.returncode in (125, 126, 127, 137):
+        raise RuntimeError(f"Check Docker before retrying: {dest}")
+    if result.returncode or result.stdout.strip() != b'{"op": "valid"}':
+        raise InvalidAction(f"candidate failed the isolated import check, see {dest.name}")
 
 
 def messages(raw):

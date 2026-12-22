@@ -1,5 +1,8 @@
 """Serial evolution and the interface shared by all the search policies."""
 
+import difflib
+from pathlib import Path
+
 from .edits import Versions, files, propose
 from .model import InvalidAction
 from .sampling import design, draw, estimate, improved, should_complete
@@ -9,7 +12,35 @@ PREDICT = """Estimate the probability that a harness edit changes the binary out
 A previous failure can become success. A previous success can regress. Look at executed lines,
 the task goal, command history and tool errors. Estimate changes, not probability of success.
 Return JSON {"probabilities":{"exact_id":0.12}} with a numeric value in [0,1] for every ID.
-Use only the given observations and diff. Do not solve tasks or recommend edits."""
+Use only the given observations and diff. Do not solve tasks or recommend edits.
+near_edit lists previously executed Python lines touched by or adjacent to each edit.
+No overlap is inconclusive, especially for new paths, templates, and initialization."""
+
+
+def edit_context(parent, candidate):
+    """Parent coordinates: one neighboring line on each side also covers pure insertions."""
+    old, new = files(parent), files(candidate)
+    context = {}
+    for path, source in old.items():
+        if not path.endswith(".py") or new[path] == source:
+            continue
+        a, b = source.splitlines(), new[path].splitlines()
+        matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+        lines = set()
+        for op, i, j, _, _ in matcher.get_opcodes():
+            if op != "equal":
+                lines.update(range(max(1, i), min(len(a), j + 1) + 1))
+        context[Path(path).name] = lines
+    return context
+
+
+def overlap(context, lines):
+    result = {}
+    for path, numbers in lines.items():
+        hits = context.get(path.split(":")[0], set()).intersection(numbers)
+        if hits:
+            result[path] = sorted(hits)[:12]
+    return result
 
 
 def scores(rows):
@@ -28,6 +59,8 @@ def brief(rows):
 
 
 class Run:
+    stop_reason = "stagnation"
+
     def __init__(self, directory, config, client, executor, seed):
         self.root = directory
         self.cfg = config
@@ -110,10 +143,14 @@ class Run:
         parent = obj["parent"]
         metadata = {"parent": parent, "proposal": obj, "diff": diff}
         self.versions.store(label, self.versions.path(parent), metadata, updated)
+        if hasattr(self.executor, "validate"):
+            self.executor.validate(self.versions.path(label))
         return metadata
 
     def predict(self, label, before, diff):
         out = {}
+        parent = self.state["current"]
+        context = edit_context(self.versions.path(parent), self.versions.path(label))
         for start in range(0, len(self.tasks), self.cfg["batch_size"]):
             ids = self.tasks[start : start + self.cfg["batch_size"]]
 
@@ -125,7 +162,23 @@ class Run:
                     raise ValueError("invalid probability")
                 return q
 
-            batch = {i: before[i][0]["evidence"] | {"reward": before[i][0]["reward"]} for i in ids}
+            batch = {}
+            for i in ids:
+                row = before[i][0]
+                hits = {}
+                if context and "trial" in row:
+                    where = (
+                        self.root
+                        / "results"
+                        / parent
+                        / i
+                        / "0"
+                        / Path(row["trial"]).parent
+                        / "lines.json"
+                    )
+                    if where.is_file():
+                        hits = overlap(context, read(where))
+                batch[i] = row["evidence"] | dict(reward=row["reward"], near_edit=hits)
             out.update(
                 self.client.json(
                     f"{label}/predict/{start}",
@@ -169,6 +222,8 @@ class Run:
             raise RuntimeError(f"Check unconfirmed charges: {self.ledger.pending()}")
         try:
             if not self.state["completed"]:
+                if hasattr(self.executor, "validate"):
+                    self.executor.validate(self.versions.path("H0"))
                 rows = self.evaluate("H0", self.tasks, "initial")
                 if cost(rows) <= 0:
                     raise RuntimeError("no measured initial cost")
@@ -178,7 +233,7 @@ class Run:
                 )
             while self.state["round"] < self.cfg["rounds"]:
                 if self.should_stop():
-                    return self.finish("stagnation")
+                    return self.finish(self.stop_reason)
                 if self.ledger.total >= self.ledger.limit:
                     raise BudgetStop
                 num = self.state["round"] + 1
@@ -198,7 +253,7 @@ class Run:
                 self.checkpoint(s)
                 print(encode(event), flush=True)
                 if self.should_stop():
-                    return self.finish("stagnation")
+                    return self.finish(self.stop_reason)
             return self.finish("round_limit")
         except BudgetStop:
             return self.finish("budget")

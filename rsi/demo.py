@@ -73,6 +73,9 @@ def reply(key, body):
                     ],
                 )
                 if "diagnosis" in data["summary"]:
+                    obj["review"] = (
+                        "Refine the previous retry limit after checking the reported failure."
+                    )
                     obj["changes"] = [
                         dict(
                             id="retry",

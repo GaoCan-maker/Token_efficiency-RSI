@@ -1,6 +1,6 @@
 # Token-efficient harness evolution
 
-从同一份 Terminus-2 出发，研究能否减少进化中的模型调用，同时保留未见任务上的性能。这里提供搜索策略、DeepSeek 接口、Harbor 执行器和离线测试。仓库不含密钥、题目、参考答案、运行日志或实验成绩。
+从同一份 Terminus-2 出发，研究能否减少进化中的 Token 消耗，同时保留未见任务上的性能。自研方法、Meta-Harness、AHE 共用 Harbor 执行器、DeepSeek 官方接口和用量记录。仓库不含密钥、基准题目、参考答案、运行日志或实验成绩。
 
 ## 先用模拟题运行
 
@@ -9,12 +9,24 @@
 ```bash
 python -m unittest discover -s tests -v
 python -m rsi ours --run demo-01 --demo
+python -m rsi meta --run demo-meta --rounds 3 --demo
+python -m rsi ahe --run demo-ahe --rounds 3 --demo
 python -m rsi ours --run plan-01
 ```
 
 最后一条只显示配置。真实执行必须显式指定 `--execute` 和 `--budget`，并在当前会话提供 `DEEPSEEK_API_KEY`。不要把密钥写进源码、命令行参数或版本库。
 
-## 一轮怎样进行
+## 三种自动进化流程
+
+| 命令 | 从哪一版改 | 怎么测新版 | 下一轮怎么选，最后交哪一版 |
+|---|---|---|---|
+| [ours](rsi/search.py) | 当前正式版 | 先抽测，估计能多做对题才补齐，单题一次 | 全测后严格提升才替换，最后交当前正式版 |
+| [meta](rsi/baselines.py) | 可搜索所有已全测的版本，任选父版本，可借用其他版本的做法 | 每版全测，默认每题两次 | 保留全部候选、逐题最高分和总分最高版，最后交总分最高的单一版本 |
+| [ahe](rsi/baselines.py) | 最新版，附逐题诊断和上轮改动报告 | 每版全测，默认每题两次，核对每项改动预测的修复和退步 | 沿最新版修改，是否回滚由下一轮提案模型决定，最后交历史最高分版本 |
+
+基线按公开流程适配。三种方法统一每轮提出一个候选，可包含多处修改。基线可用 `--repeats 1` 做相同重复次数的对照。AHE 的 Agent Debugger 只部分开源，这里用 DeepSeek 读取轨迹摘录并给出诊断。详见 [实现差异和对照测试](docs/baselines.md)。
+
+## 自研方法的一轮
 
 1. H0 在 89 道 Terminal-Bench 2.1 搜索题上各执行一次。保存结果、轨迹、实际执行的代码行和 Token。初始全测用量记作 C₀。
 2. 提案模型只可读取当前版的代码、逐题结果和轨迹。允许在这些材料中查找字符串、分段读取，并对现有 Python 文件和提示词做多处修改。每轮只生成一个候选。上一轮失败时额外传入简短的拒绝记录。
@@ -23,7 +35,7 @@ python -m rsi ours --run plan-01
 5. 对抽中题计算 Σ(新成绩 − 旧成绩) / πᵢ。估计净增为正才补齐其余题。空样本直接全测。已全测时只比较真实成绩。只有完整通过数严格增加，才把候选替换为当前版。抽测有误拒风险。
 6. 自上次换版以来累计用量达到 2C₀ 时停止。总预算或最大轮数先到也会停止。只冻结完整评测过的版本，评估集独立计费。
 
-`full` 关闭抽测和停滞早停，`random` 等概率 40% 抽题，`no-stop` 关闭停滞早停。估分思路参考 [Active Statistical Inference](https://proceedings.mlr.press/v235/zrnic24a.html)。
+`full` 关闭抽测和停滞早停，`random` 等概率 40% 抽题，`no-stop` 关闭停滞早停。搜索冻结后，`audit` 只补测被筛掉版本的剩余题，单独统计漏掉的好版本和额外费用。`assess` 只用冻结版本跑独立测试集。估分思路参考 [Active Statistical Inference](https://proceedings.mlr.press/v235/zrnic24a.html)。
 
 ## 运行环境
 

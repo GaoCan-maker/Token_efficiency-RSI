@@ -137,6 +137,12 @@ async def run_trial(job, source, env, v):
 
 
 class Benchmark:
+    @staticmethod
+    def validate(base):
+        from .bridge import validate
+
+        validate(base)
+
     def __init__(self, client, split="tb89", retry=False):
         self.client, self.split, self.retry = client, split, retry
         self.tasks = locked_tasks(split)

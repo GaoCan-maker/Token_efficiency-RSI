@@ -7,9 +7,11 @@ from unittest.mock import patch
 
 from rsi import demo
 from rsi.__main__ import main, run_search
+from rsi.audit import audit
 from rsi.edits import edits, request
 from rsi.model import Client
 from rsi.sampling import design, draw, estimate, improved, should_complete
+from rsi.search import edit_context, overlap
 from rsi.storage import Ledger, read
 
 
@@ -36,6 +38,16 @@ class Sampling(unittest.TestCase):
         self.assertTrue(all(0.1 <= p <= 1 for p in pi.values()))
         self.assertEqual(pi["a"], 1)
         self.assertEqual(draw(pi, "42"), draw(dict(reversed(list(pi.items()))), "42"))
+
+    def test_changed_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = demo.seed(Path(d) / "a")
+            new = demo.seed(Path(d) / "b")
+            (new / "control.py").write_text("def attempts():\n    return 2\n")
+            hits = overlap(
+                edit_context(old, new), {"control.py:attempts": [2], "other.py:entry": [2]}
+            )
+            self.assertEqual(hits, {"control.py:attempts": [2]})
 
     def test_bad_data(self):
         for q in [{}, {"i": 1.5}, {"i": float("nan")}, {"i": True}]:
@@ -136,6 +148,23 @@ class Search(unittest.TestCase):
             self.assertEqual("predict" in r["usage"], m == "no-stop")
             if m == "full":
                 self.assertEqual(r["usage"]["full"]["calls"], 30)
+
+    def test_independent_audit(self):
+        cfg_run = cfg()
+        src = self.root / "search"
+        final = run_search(src, cfg_run)
+        dest = self.root / "audit"
+        client = Client(Ledger(":memory:", 1_000_000), demo.reply)
+        backend = demo.Fixture(client)
+        result = audit(src, dest, cfg_run, client, backend)
+        self.assertGreater(result["checked"], 0)
+        self.assertEqual(result["missed"], 0)
+        self.assertEqual(read(src / "final.json"), final)
+        self.assertEqual(
+            client.ledger.usage()["audit"]["calls"],
+            sum(r["extra_tasks"] for r in result["details"]),
+        )
+        self.assertEqual(audit(src, dest, cfg_run, client, backend), result)
 
     def test_dry_default(self):
         with (

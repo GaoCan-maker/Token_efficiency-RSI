@@ -21,5 +21,10 @@ frozen/
 locks/
 harnesses/
 .tmp/
+smoke/
+references/
+manifests/
+*.bundle
+*.log
 *.tgz
 *.tar.gz

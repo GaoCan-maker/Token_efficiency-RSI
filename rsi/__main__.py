@@ -6,11 +6,19 @@ import os
 from pathlib import Path
 
 from . import demo
+from .baselines import AHE, MetaHarness
 from .model import MODEL, URL, Client
 from .search import Run, Serial, brief, scores
 from .storage import Ledger, encode, fingerprint, read, slug, tree, write
 
-METHODS = {"ours": Serial, "full": Serial, "random": Serial, "no-stop": Serial}
+METHODS = {
+    "ours": Serial,
+    "meta": MetaHarness,
+    "ahe": AHE,
+    "full": Serial,
+    "random": Serial,
+    "no-stop": Serial,
+}
 
 
 def config(args):
@@ -120,10 +128,46 @@ def assess(root, args):
             )
 
 
+def run_audit(root, args):
+    from .audit import audit
+    from .benchmark import Benchmark
+
+    cfg = read(root / "config.json")
+    final = read(root / "final.json")
+    if cfg["mode"] != "real" or cfg["runner"] != build_id():
+        raise ValueError("not a matching production run")
+    if cfg["search_hash"] != read("locks/splits.json")["tb89"]:
+        raise ValueError("search tasks changed")
+    if tree(root / "frozen" / slug(final["version"]) / "agent_impl") != final["sha256"]:
+        raise ValueError("frozen version changed")
+    dest = Path("runs/audit") / slug(args.run)
+    with lock_file(dest):
+        write(
+            dest / "input.json",
+            dict(
+                final_hash=fingerprint(final),
+                config_hash=fingerprint(cfg),
+                state_hash=fingerprint(read(root / "state.json")),
+                budget=args.budget,
+            ),
+            locked=True,
+        )
+        ledger = Ledger(dest / "ledger.sqlite", args.budget)
+        client = Client(ledger)
+        try:
+            backend = Benchmark(client, "tb89", args.retry_invalid)
+            return audit(root, dest, cfg, client, backend)
+        finally:
+            write(
+                dest / "usage.json",
+                dict(total=ledger.total, by_stage=ledger.usage(), pending=ledger.pending()),
+            )
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser()
-    p.add_argument("method", choices=[*METHODS, "assess"])
+    p.add_argument("method", choices=[*METHODS, "assess", "audit"])
     p.add_argument("--run", type=slug, required=True)
     p.add_argument("--rounds", type=int, default=10)
     p.add_argument("--budget", type=int, help="Total input (including cache) plus output tokens")
@@ -137,8 +181,10 @@ def main():
     group.add_argument("--execute", action="store_true")
     args = p.parse_args()
     test = args.method == "assess"
-    if test != bool(args.split) or (test and args.demo):
-        p.error("only assess requires --split and it accepts frozen real runs only")
+    if test != bool(args.split) or (args.method in ("audit", "assess") and args.demo):
+        p.error("only assess requires --split. Audit and assess accept frozen real runs only")
+    if args.method in ("assess", "audit") and args.repeats == 2:
+        p.error("evaluation and audit use one trial per task")
     if args.execute and (not args.budget or args.budget <= 0):
         p.error("set --budget explicitly")
     if args.budget is None:
@@ -163,7 +209,12 @@ def main():
         return
     if args.execute and not os.environ.get("DEEPSEEK_API_KEY"):
         p.error("DEEPSEEK_API_KEY not set")
-    result = assess(root, args) if test else run_search(root, cfg, retry=args.retry_invalid)
+    if test:
+        result = assess(root, args)
+    elif args.method == "audit":
+        result = run_audit(root, args)
+    else:
+        result = run_search(root, cfg, retry=args.retry_invalid)
     print(encode({k: v for k, v in result.items() if k != "tasks"}))
 
 

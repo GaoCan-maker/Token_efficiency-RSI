@@ -1,0 +1,1 @@
+Write HE_OK to /tmp/he-ready.

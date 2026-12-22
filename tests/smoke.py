@@ -6,6 +6,8 @@ from pathlib import Path
 
 from infra.staging import offline_copy
 from rsi.benchmark import Job, run_trial
+from rsi.bridge import validate
+from rsi.edits import Versions
 from rsi.model import Client
 from rsi.storage import Ledger, encode
 
@@ -34,7 +36,7 @@ def local(key, req):
 
 
 def run(kind):
-    source = Path("smoke/he-local-" + kind).resolve()
+    source = Path(__file__).resolve().parent / "fixtures" / ("he-local-" + kind)
     assert source.is_dir()
     base = Path("harnesses/H0/agent_impl")
     if kind == "separate":
@@ -53,5 +55,12 @@ def run(kind):
 
 
 if __name__ == "__main__":
+    Path("smoke").mkdir(exist_ok=True)
+    Path(".tmp").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="smoke") as d:
+        v = Versions(Path(d))
+        v.store("H0", Path("harnesses/H0/agent_impl"), {})
+        validate(v.path("H0"))
+        print("PASS isolated H0 import")
     run("shared")
     run("separate")

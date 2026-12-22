@@ -66,7 +66,6 @@ async def run():
     from agent_impl import Terminus2
     from harbor.models.agent.context import AgentContext
 
-    init = json.loads(sys.stdin.readline())
     logs = Path("/tmp/records")
     logs.mkdir()
     agent = Terminus2(
@@ -75,6 +74,18 @@ async def run():
         base_url="http://127.0.0.1:1/v1",
         record_terminal_session=False,
     )
+    if "--validate" in sys.argv:
+        import inspect
+
+        inspect.signature(agent.setup).bind(object())
+        inspect.signature(agent.run).bind(
+            instruction="check", environment=object(), context=AgentContext()
+        )
+        if not all(inspect.iscoroutinefunction(fn) for fn in (agent.setup, agent.run)):
+            raise TypeError("expected async setup and run")
+        wire(dict(op="valid"))
+        return
+    init = json.loads(sys.stdin.readline())
     env = Environment()
     env.default_user = init["default_user"]
     hits = monitor()
