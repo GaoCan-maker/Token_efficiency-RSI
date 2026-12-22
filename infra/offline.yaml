@@ -1,0 +1,8 @@
+services:
+  main:
+    network_mode: none
+    networks: !reset []
+    ports: !reset []
+    cap_drop:
+      - NET_ADMIN
+      - NET_RAW

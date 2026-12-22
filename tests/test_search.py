@@ -1,0 +1,150 @@
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from rsi import demo
+from rsi.__main__ import main, run_search
+from rsi.edits import edits, request
+from rsi.model import Client
+from rsi.sampling import design, draw, estimate, improved, should_complete
+from rsi.storage import Ledger, read
+
+
+def cfg(method="ours", **kw):
+    return (
+        dict(
+            mode="demo",
+            method=method,
+            repeats=1,
+            batch_size=8,
+            budget=1_000_000,
+            rounds=10,
+            seed=42,
+        )
+        | kw
+    )
+
+
+class Sampling(unittest.TestCase):
+    def test_design(self):
+        c = {"a": 7, "b": 30, "c": 120, "d": 400}
+        pi = design(c, {"a": 0.9, "b": 0.33, "c": 0.55, "d": 0.02})
+        self.assertAlmostEqual(sum(c[k] * pi[k] for k in c), 0.4 * sum(c.values()), places=9)
+        self.assertTrue(all(0.1 <= p <= 1 for p in pi.values()))
+        self.assertEqual(pi["a"], 1)
+        self.assertEqual(draw(pi, "42"), draw(dict(reversed(list(pi.items()))), "42"))
+
+    def test_bad_data(self):
+        for q in [{}, {"i": 1.5}, {"i": float("nan")}, {"i": True}]:
+            with self.assertRaises(ValueError):
+                design({"i": 0}, q)
+
+    def test_unbiased(self):
+        before = {"a": 0, "b": 1}
+        pi = {"a": 1, "b": 0.25}
+        self.assertEqual(estimate(before, {"a": 1, "b": 0}, pi), -3)
+        self.assertEqual(
+            0.75 * estimate(before, {"a": 1}, pi) + 0.25 * estimate(before, {"a": 1, "b": 0}, pi), 0
+        )
+        self.assertTrue(should_complete(before, {}, pi))
+        self.assertFalse(should_complete(before, {"a": 0}, pi))
+        self.assertTrue(should_complete(before, {"a": 1}, pi))
+        self.assertFalse(should_complete(before, {"a": 1, "b": 0}, pi))
+        self.assertFalse(improved(before, {"a": 1, "b": 0}))
+        self.assertFalse(improved(before, {"a": 1}))
+
+    def test_boundaries(self):
+        with self.assertRaises(ValueError):
+            request({}, dict(action="read", path="../data"))
+        with self.assertRaises(ValueError):
+            edits({"x.py": "ok"}, [dict(file="../x", old="ok", new="x")], [])
+        with self.assertRaises(SyntaxError):
+            edits({"x.py": "ok"}, [dict(file="x.py", old="ok", new="if:")], [])
+        with self.assertRaises(ValueError):
+            edits({"x.txt": "{name}"}, [dict(file="x.txt", old="{name}", new="x")], [])
+        with self.assertRaises(ValueError):
+            edits({"x.txt": "a"}, [dict(file="x.txt", old="a", new="task-FIX")], ["task-FIX"])
+
+
+class Search(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+        log = redirect_stdout(io.StringIO())
+        log.__enter__()
+        self.addCleanup(log.__exit__, None, None, None)
+
+    def test_accept_screen_stop_resume(self):
+        out = run_search(self.root, cfg())
+        self.assertEqual(out["reason"], "stagnation")
+        self.assertEqual(out["version"], "v0001")
+        self.assertEqual(out["c0"], 22500)
+        self.assertEqual(
+            out["usage"]["complete"]["calls"] + len(read(self.root / "plans/v0001.json")["sample"]),
+            10,
+        )
+        state = read(self.root / "state.json")
+        self.assertEqual(state["history"][1]["status"], "screened_out")
+        self.assertGreaterEqual(out["tokens"] - state["accepted_at"], 2 * out["c0"])
+        self.assertEqual(run_search(self.root, cfg(), lambda *_: self.fail("reissued")), out)
+        with self.assertRaises(ValueError):
+            run_search(self.root, cfg(seed=7))
+
+    def test_budget_and_retry_accounting(self):
+        o = run_search(self.root, cfg(budget=26000))
+        self.assertEqual(o["version"], "H0")
+        self.assertEqual(o["reason"], "budget")
+        self.assertLessEqual(o["tokens"], 26000)
+        ledger = Ledger(":memory:", 10000)
+        c = Client(ledger, demo.reply)
+        a = c.call("a", "task", [])
+        self.assertEqual(a, c.call("a", "task", []))
+        self.assertEqual(ledger.total, 2250)
+        self.assertEqual(ledger.usage()["task"]["cached"], 30)
+        ledger.start("pending", "task", {})
+        with self.assertRaises(RuntimeError):
+            c.call("b", "task", [])
+
+    def test_interrupted_trial(self):
+        first = True
+
+        def interrupted(k, body):
+            nonlocal first
+            if k.startswith("H0/toy-06") and first:
+                first = False
+                raise TimeoutError
+            return demo.reply(k, body)
+
+        with self.assertRaises(TimeoutError):
+            run_search(self.root, cfg(), interrupted)
+        with self.assertRaises(RuntimeError):
+            run_search(self.root, cfg())
+        db = Ledger(self.root / "ledger.sqlite", 1000000)
+        self.assertEqual(db.total, 6 * 2250)
+        db.cancel_unbilled(db.pending()[0])
+        out = run_search(self.root, cfg())
+        self.assertEqual(out["usage"]["initial"]["calls"], 10)
+
+    def test_ablations(self):
+        for m in ["full", "random", "no-stop"]:
+            r = run_search(self.root / m, cfg(m, rounds=3))
+            self.assertEqual(r["rounds"], 3)
+            self.assertEqual("predict" in r["usage"], m == "no-stop")
+            if m == "full":
+                self.assertEqual(r["usage"]["full"]["calls"], 30)
+
+    def test_dry_default(self):
+        with (
+            patch("sys.argv", ["rsi", "ours", "--run", "a"]),
+            patch("rsi.__main__.run_search") as run,
+        ):
+            main()
+            run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

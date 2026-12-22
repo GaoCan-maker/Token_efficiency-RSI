@@ -1,0 +1,280 @@
+"""Serial evolution and the interface shared by all the search policies."""
+
+from .edits import Versions, files, propose
+from .model import InvalidAction
+from .sampling import design, draw, estimate, improved, should_complete
+from .storage import BudgetStop, encode, read, slug, tree, write
+
+PREDICT = """Estimate the probability that a harness edit changes the binary outcome on each task.
+A previous failure can become success. A previous success can regress. Look at executed lines,
+the task goal, command history and tool errors. Estimate changes, not probability of success.
+Return JSON {"probabilities":{"exact_id":0.12}} with a numeric value in [0,1] for every ID.
+Use only the given observations and diff. Do not solve tasks or recommend edits."""
+
+
+def scores(rows):
+    return {i: sum(t["reward"] for t in trials) / len(trials) for i, trials in rows.items()}
+
+
+def cost(rows):
+    return sum(t["tokens"] for ts in rows.values() for t in ts)
+
+
+def brief(rows):
+    return {
+        i: dict(rewards=[t["reward"] for t in trials], tokens=sum(t["tokens"] for t in trials))
+        for i, trials in rows.items()
+    }
+
+
+class Run:
+    def __init__(self, directory, config, client, executor, seed):
+        self.root = directory
+        self.cfg = config
+        self.client = client
+        self.ledger = client.ledger
+        self.executor = executor
+        self.tasks = sorted(executor.tasks)
+        if not self.tasks:
+            raise ValueError("empty search set")
+        self.versions = Versions(directory / "versions")
+        self.versions.store("H0", seed, {"parent": None})
+        self.initial = dict(
+            current="H0", best="H0", round=0, accepted_at=0, history=[], completed=[]
+        )
+        self.state = (
+            read(self.root / "state.json")
+            if (self.root / "state.json").exists()
+            else self.initial.copy()
+        )
+
+    def evaluate(self, version, tasks, stage):
+        """One immutable receipt per version, task and repeat, including across resumes."""
+        base = self.versions.path(version)
+        if not set(tasks) <= set(self.tasks) or len(tasks) != len(set(tasks)):
+            raise ValueError("invalid task selection")
+        rows = {}
+        for i in sorted(tasks):
+            trials = []
+            for rep in range(self.cfg["repeats"]):
+                d = self.root / "results" / version / slug(i) / str(rep)
+                d.mkdir(parents=True, exist_ok=True)
+                p = d / "receipt.json"
+                if not p.exists():
+                    if self.ledger.total >= self.ledger.limit:
+                        raise BudgetStop
+                    key = f"{version}/{i}/{rep}"
+                    t = self.executor.run(base, i, d, key, stage)
+                    if t["reward"] not in (0, 1) or t["tokens"] < 0:
+                        raise ValueError("invalid measurement")
+                    write(p, t, locked=True)
+                trials.append(read(p))
+            rows[i] = trials
+        return rows
+
+    def measured(self, v):
+        result = {}
+        for i in self.tasks:
+            ps = [
+                self.root / "results" / v / i / str(n) / "receipt.json"
+                for n in range(self.cfg["repeats"])
+            ]
+            if not all(p.is_file() for p in ps):
+                raise RuntimeError(f"{v} is not fully verified")
+            result[i] = [read(p) for p in ps]
+        return result
+
+    def workspace(self, versions):
+        view = {}
+        parents = {}
+        for v in versions:
+            src = files(self.versions.path(v))
+            parents[v] = src
+            view.update({v + "/code/" + p: s for p, s in src.items()})
+            rows = self.measured(v)
+            view[v + "/results.json"] = encode(brief(rows))
+            for i, trials in rows.items():
+                for n, t in enumerate(trials):
+                    view[f"{v}/trace/{i}/{n}"] = (
+                        self.root / "results" / v / i / str(n) / "trace.jsonl"
+                    )
+            view[v + "/changes.json"] = encode(read(self.versions.root / v / "version.json"))
+        return view, parents
+
+    def candidate(self, label, versions, summary, extra="", validate=None, more=None):
+        view, parents = self.workspace(versions)
+        view.update(more or {})
+        obj, updated, diff = propose(
+            self.client, label, view, parents, summary, self.tasks, extra, validate
+        )
+        parent = obj["parent"]
+        metadata = {"parent": parent, "proposal": obj, "diff": diff}
+        self.versions.store(label, self.versions.path(parent), metadata, updated)
+        return metadata
+
+    def predict(self, label, before, diff):
+        out = {}
+        for start in range(0, len(self.tasks), self.cfg["batch_size"]):
+            ids = self.tasks[start : start + self.cfg["batch_size"]]
+
+            def check(o):
+                q = o["probabilities"]
+                if not isinstance(q, dict) or set(q) != set(ids):
+                    raise ValueError("IDs must match exactly")
+                if any(type(p) not in (int, float) or not 0 <= p <= 1 for p in q.values()):
+                    raise ValueError("invalid probability")
+                return q
+
+            batch = {i: before[i][0]["evidence"] | {"reward": before[i][0]["reward"]} for i in ids}
+            out.update(
+                self.client.json(
+                    f"{label}/predict/{start}",
+                    "predict",
+                    PREDICT,
+                    dict(diff=diff, tasks=batch),
+                    check,
+                )
+            )
+        return out
+
+    def checkpoint(self, state):
+        write(self.root / "state.json", state)
+        self.state = state
+
+    def finish(self, reason):
+        s = self.state
+        if not s["completed"]:
+            raise RuntimeError("No fully measured H0. Budget too small for initialization.")
+        best = s["best"]
+        path = self.versions.path(best)
+        frozen = Versions(self.root / "frozen")
+        frozen.store(best, path, {"selected": best, "method": self.cfg["method"]})
+        final = dict(
+            version=best,
+            sha256=tree(path),
+            reason=reason,
+            rounds=s["round"],
+            search_score=sum(scores(self.measured(best)).values()) / len(self.tasks),
+            tokens=self.ledger.total,
+            usage=self.ledger.usage(),
+            c0=s["c0"],
+        )
+        write(self.root / "final.json", final, locked=True)
+        return final
+
+    def start(self):
+        if (self.root / "final.json").exists():
+            return read(self.root / "final.json")
+        if self.ledger.pending():
+            raise RuntimeError(f"Check unconfirmed charges: {self.ledger.pending()}")
+        try:
+            if not self.state["completed"]:
+                rows = self.evaluate("H0", self.tasks, "initial")
+                if cost(rows) <= 0:
+                    raise RuntimeError("no measured initial cost")
+                self.checkpoint(
+                    self.state
+                    | dict(completed=["H0"], c0=cost(rows), accepted_at=self.ledger.total)
+                )
+            while self.state["round"] < self.cfg["rounds"]:
+                if self.should_stop():
+                    return self.finish("stagnation")
+                if self.ledger.total >= self.ledger.limit:
+                    raise BudgetStop
+                num = self.state["round"] + 1
+                v = f"v{num:04}"
+                try:
+                    event = self.step(v)
+                except InvalidAction as e:
+                    event = dict(version=v, status="invalid_proposal", reason=str(e))
+                s = self.state.copy()
+                s.update(round=num)
+                for name in ("best", "current", "accepted_at"):
+                    if name in event:
+                        s[name] = event[name]
+                s["completed"] = s["completed"] + event.get("completed", [])
+                event.update(tokens_to_date=self.ledger.total, round=num)
+                s["history"] = s["history"] + [event]
+                self.checkpoint(s)
+                print(encode(event), flush=True)
+                if self.should_stop():
+                    return self.finish("stagnation")
+            return self.finish("round_limit")
+        except BudgetStop:
+            return self.finish("budget")
+        finally:
+            write(
+                self.root / "usage.json",
+                dict(
+                    total=self.ledger.total,
+                    by_stage=self.ledger.usage(),
+                    pending=self.ledger.pending(),
+                ),
+            )
+
+    def should_stop(self):
+        return False
+
+
+class Serial(Run):
+    def should_stop(self):
+        s = self.state
+        return (
+            self.cfg["method"] not in ("full", "no-stop")
+            and self.ledger.total - s["accepted_at"] >= 2 * s["c0"]
+        )
+
+    def step(self, v):
+        s = self.state
+        current = s["current"]
+        prior = self.measured(current)
+        old = scores(prior)
+        previous = s["history"][-1] if s["history"] else {}
+        summary = dict(
+            results=brief(prior),
+            previous_rejection=None if previous.get("status") == "accepted" else previous,
+        )
+        meta = self.candidate(
+            v,
+            [current],
+            summary,
+            "Start only from the current official parent. Return a single coherent version.",
+        )
+        method = self.cfg["method"]
+        info = dict(
+            version=v,
+            parent=current,
+            reason=meta["proposal"]["reason"],
+            old_correct=sum(old.values()),
+        )
+        if method == "full":
+            after = self.evaluate(v, self.tasks, "full")
+        else:
+            c = {i: prior[i][0]["tokens"] for i in self.tasks}
+            if method == "random":
+                q = None
+                pi = dict.fromkeys(self.tasks, 0.4)
+            else:
+                q = self.predict(v, prior, meta["diff"])
+                pi = design(c, q)
+            sample = draw(pi, f"{self.cfg['seed']}:{v}")
+            plan = dict(cost=c, q=q, pi=pi, sample=sample)
+            write(self.root / "plans" / f"{v}.json", plan, locked=True)
+            after = self.evaluate(v, sample, "sample")
+            partial = scores(after)
+            g = estimate(old, partial, pi)
+            info.update(
+                sampled=len(sample),
+                gain_estimate=g,
+                rescued=sum(partial[i] > old[i] for i in sample),
+                regressed=sum(partial[i] < old[i] for i in sample),
+            )
+            if should_complete(old, partial, pi):
+                after.update(self.evaluate(v, sorted(old.keys() - partial.keys()), "complete"))
+            elif len(sample) < len(old):
+                return info | dict(status="screened_out")
+        actual = scores(after)
+        info.update(new_correct=sum(actual.values()), completed=[v])
+        if improved(old, actual):
+            return info | dict(status="accepted", best=v, current=v, accepted_at=self.ledger.total)
+        return info | dict(status="rejected")

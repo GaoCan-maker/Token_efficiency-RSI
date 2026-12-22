@@ -1,0 +1,180 @@
+"""One execution backend for search and frozen evaluation. Tasks are resolved only by split lock."""
+
+import asyncio
+import re
+import shutil
+from pathlib import Path
+
+from infra.grading import dependency_failure, terminal_config, terminal_pool_config
+from infra.staging import offline_copy
+
+from .model import MODEL
+from .storage import encode, read, tree
+
+
+def locked_tasks(split):
+    from hashlib import sha256
+
+    n = {"tb89": 89, "terminal100": 100, "deep113": 113}[split]
+    p = Path("manifests") / (split + ".json")
+    if sha256(p.read_bytes()).hexdigest() != read("locks/splits.json")[split]:
+        raise ValueError("manifest changed")
+    manifest = read(p)
+    rows = {r["id"]: r for r in manifest["tasks"]}
+    if manifest["split"] != split or len(rows) != n or len(manifest["tasks"]) != n:
+        raise ValueError("incorrect task manifest")
+    for name, r in rows.items():
+        d = Path(r["path"])
+        if d.name != name or tree(d) != r["sha256"]:
+            raise ValueError(f"task changed: {name}")
+    return rows
+
+
+def text(s, n):
+    if not s:
+        return ""
+    return s if len(s) <= n else s[: n // 2] + " ... " + s[-n // 2 :]
+
+
+class Job:
+    def __init__(self, client, key, stage, source, directory):
+        self.client, self.key, self.stage = client, key, stage
+        self.source, self.dir = source, directory
+        self.inputs = self.outputs = self.cached = self.calls = 0
+        self.error = None
+        self.paths = {}
+        self.actions = []
+        self.decisions = []
+        self.errors = []
+
+    def record(self, kind, **data):
+        with (self.dir / "trace.jsonl").open("a", encoding="utf8") as f:
+            f.write(encode(dict(kind=kind, **data)) + "\n")
+        if kind == "shell":
+            self.actions.append(text(data["command"], 160))
+            if data["return_code"]:
+                self.errors.append(text(data["stderr"] or data["stdout"], 240))
+        if kind == "decision":
+            self.decisions.append(text(data["answer"], 420))
+            if re.search("error|failed|exception|timeout", data["observation"], re.I):
+                self.errors.append(text(data["observation"], 360))
+
+    async def infer(self, history):
+        key = f"{self.key}/call{self.calls}"
+        # Complete accounting even if Harbor cancels the task while an HTTP response is in flight.
+        pending = asyncio.create_task(asyncio.to_thread(self.client.call, key, self.stage, history))
+        interrupted = False
+        try:
+            reply = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            interrupted = True
+            reply = await pending
+        u = reply["usage"]
+        self.inputs += u["prompt_tokens"]
+        self.outputs += u["completion_tokens"]
+        self.cached += (
+            u.get(
+                "prompt_cache_hit_tokens",
+                (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            )
+            or 0
+        )
+        self.calls += 1
+        self.record(
+            "decision",
+            observation=history[-1]["content"],
+            answer=reply["choices"][0]["message"].get("content", ""),
+            usage=u,
+        )
+        if interrupted:
+            raise asyncio.CancelledError
+        return reply
+
+    def evidence(self, goal):
+        paths = [k for k in self.paths if not k.endswith(":<module>")]
+        return dict(
+            goal=text(goal, 550),
+            calls=self.calls,
+            tools=self.decisions[-3:] or self.actions[-4:],
+            errors=self.errors[-3:],
+            paths=paths[-45:],
+        )
+
+
+async def run_trial(job, source, env, v):
+    import uuid
+
+    from harbor.models.trial.config import TrialConfig
+    from harbor.trial.trial import Trial
+
+    from .bridge import ACTIVE
+
+    tc = TrialConfig(
+        task={"path": source},
+        trial_name="he-" + uuid.uuid4().hex[:16],
+        trials_dir=job.dir.resolve(),
+        agent={"import_path": "rsi.bridge:IsolatedTerminus", "model_name": "openai/" + MODEL},
+        environment=env,
+        verifier=v,
+    )
+    token = ACTIVE.set(job)
+    try:
+        t = await Trial.create(tc)
+        result = await t.run()
+        if job.error is not None:
+            raise job.error
+        trial = job.dir / tc.trial_name
+        if not result.reward_valid:
+            raise RuntimeError(f"Unscored trial: {trial}")
+        reward = result.verifier_result.rewards.get("reward")
+        if reward not in (0, 1):
+            raise RuntimeError("nonbinary or missing reward")
+        if not reward and dependency_failure(trial):
+            raise RuntimeError(f"dependency failure: {trial}")
+        return int(reward), trial
+    finally:
+        ACTIVE.reset(token)
+
+
+class Benchmark:
+    def __init__(self, client, split="tb89", retry=False):
+        self.client, self.split, self.retry = client, split, retry
+        self.tasks = locked_tasks(split)
+        if split == "deep113":
+            self.env, self.verifier = {"import_path": "infra.runtime:OfflineDocker"}, {}
+        elif split == "tb89":
+            self.env, self.verifier = terminal_config()
+        else:
+            self.env, self.verifier = terminal_pool_config()
+
+    def run(self, base, i, d, key, stage):
+        if shutil.disk_usage(".").free < 75 * 2**30:
+            raise RuntimeError("low disk space")
+        src = Path(self.tasks[i]["path"]).resolve()
+        if tree(src) != self.tasks[i]["sha256"]:
+            raise ValueError("changed task")
+        if self.split == "deep113":
+            src = offline_copy(src, Path(".tmp").resolve())
+        attempt = len(list(d.glob("attempt-*")))
+        if attempt and not self.retry:
+            raise RuntimeError(f"Inspect interrupted trial {d} before using --retry-invalid")
+        dest = d / f"attempt-{attempt}"
+        dest.mkdir()
+        print(f"[{stage}] {key}, attempt {attempt + 1}", flush=True)
+        job = Job(self.client, f"{key}/{attempt}", stage, base, dest)
+        reward, trial = asyncio.run(run_trial(job, src, self.env, self.verifier))
+        if job.calls == 0:
+            raise RuntimeError("no measured model usage")
+        shutil.copyfile(dest / "trace.jsonl", d / "trace.jsonl")
+        verifier = trial / "verifier/test-stdout.txt"
+        feedback = text(verifier.read_text(errors="replace"), 1800) if verifier.exists() else ""
+        return dict(
+            reward=reward,
+            tokens=job.inputs + job.outputs,
+            input=job.inputs,
+            output=job.outputs,
+            cached=job.cached,
+            trial=str(trial.relative_to(d)),
+            feedback=feedback,
+            evidence=job.evidence((src / "instruction.md").read_text()),
+        )
