@@ -4,17 +4,56 @@ import math
 import random
 from collections.abc import Mapping
 
+SEARCH_REPEATS = 2
+SCORES = (0.0, 0.5, 1.0)
+MIN_SECOND_MOMENT = 0.01
+TARGET_COST_FRACTION = 0.40
 
-def design(costs: Mapping[str, int], q: Mapping[str, float], fraction=0.40, minimum=0.10):
-    if not costs or costs.keys() != q.keys() or not 0 < minimum <= fraction <= 1:
+
+def valid_score(value):
+    return type(value) in (int, float) and value in SCORES
+
+
+def normalize_distribution(values):
+    """Index k means the candidate succeeds k times out of two. Allow rounding only."""
+    if not isinstance(values, list) or len(values) != len(SCORES):
+        raise ValueError("expected [p0,p1,p2] for each task")
+    if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in values):
+        raise ValueError("probabilities must be numbers in [0,1]")
+    total = math.fsum(values)
+    if not math.isclose(total, 1.0, rel_tol=0, abs_tol=1e-3):
+        raise ValueError("p0+p1+p2 must equal one")
+    return [x / total for x in values]
+
+
+def second_moment(parent_score, probabilities):
+    """Predicted E[(B-A)^2 | observed A, evidence, edit] for the zero-change estimator."""
+    if not valid_score(parent_score):
+        raise ValueError("invalid parent score")
+    pmf = normalize_distribution(probabilities)
+    return math.fsum(p * (b - parent_score) ** 2 for b, p in zip(SCORES, pmf, strict=True))
+
+
+def weights(costs: Mapping[str, int], moments: Mapping[str, float]):
+    if not costs or costs.keys() != moments.keys():
+        raise ValueError("missing cost or second moment")
+    if any(type(c) is not int or c <= 0 for c in costs.values()):
+        raise ValueError("pair costs must be positive integer token counts")
+    if any(type(x) not in (float, int) or not 0 <= x <= 1 for x in moments.values()):
+        raise ValueError("invalid second moment")
+    return {i: math.sqrt(max(moments[i], MIN_SECOND_MOMENT) / costs[i]) for i in sorted(costs)}
+
+
+def design(
+    costs: Mapping[str, int],
+    moments: Mapping[str, float],
+    fraction=TARGET_COST_FRACTION,
+    minimum=0.10,
+):
+    if not 0 < minimum <= fraction <= 1:
         raise ValueError("invalid sampling population or bounds")
-    if any(type(c) is not int or c < 0 for c in costs.values()):
-        raise ValueError("costs must be nonnegative integer token counts")
-    if any(type(p) not in (float, int) or not 0 <= p <= 1 for p in q.values()):
-        raise ValueError("invalid flip probability")
-    c = {i: max(1, costs[i]) for i in sorted(costs)}
-    w = {i: math.sqrt(max(q[i], 0.01) / c[i]) for i in c}
-    target = fraction * sum(c.values())
+    w = weights(costs, moments)
+    target = fraction * sum(costs.values())
 
     def inclusion(lam, i):
         return min(1.0, max(minimum, lam * w[i]))
@@ -22,11 +61,11 @@ def design(costs: Mapping[str, int], q: Mapping[str, float], fraction=0.40, mini
     lo, hi = 0.0, 1 / min(w.values())
     for _ in range(80):
         mid = (lo + hi) / 2
-        if math.fsum(c[i] * inclusion(mid, i) for i in c) < target:
+        if math.fsum(costs[i] * inclusion(mid, i) for i in w) < target:
             lo = mid
         else:
             hi = mid
-    return {i: inclusion(hi, i) for i in c}
+    return {i: inclusion(hi, i) for i in w}
 
 
 def draw(pi, seed):
@@ -37,9 +76,9 @@ def draw(pi, seed):
 def estimate(before, sampled, pi):
     if before.keys() != pi.keys() or not sampled.keys() <= before.keys():
         raise ValueError("unknown or missing task")
-    if any(x not in (0, 1) for x in [*before.values(), *sampled.values()]):
-        raise ValueError("only binary rewards are supported")
-    if not all(0 < p <= 1 for p in pi.values()):
+    if not all(valid_score(x) for x in [*before.values(), *sampled.values()]):
+        raise ValueError("expected two-attempt scores in {0, 0.5, 1}")
+    if not all(type(p) in (int, float) and 0 < p <= 1 for p in pi.values()):
         raise ValueError("invalid inclusion probability")
     return math.fsum((sampled[i] - before[i]) / pi[i] for i in sorted(sampled))
 

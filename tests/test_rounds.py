@@ -30,7 +30,7 @@ class Protocol(unittest.TestCase):
         return json.loads(out.getvalue().splitlines()[-1])
 
     def test_preview_and_guards(self):
-        for name, k, num in [("ours", 1, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
+        for name, k, num in [("ours", 2, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
             cfg_preview = self.cli(name)
             self.assertEqual(cfg_preview["mode"], "preview")
             self.assertEqual(cfg_preview["rounds"], 10)
@@ -45,6 +45,11 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.cli(name, "--rounds", "11")
         self.assertEqual(self.cli("audit", "--budget", "987654")["budget"], 987654)
+        self.assertEqual(self.cli("audit")["repeats"], 2)
+        for name in ("ours", "random", "full", "no-stop", "audit"):
+            self.assertEqual(self.cli(name)["repeats"], 2)
+            with self.assertRaises(SystemExit):
+                self.cli(name, "--repeats", "1")
         self.assertEqual(self.cli("assess", "--split", "deep113")["repeats"], 1)
 
     def test_dispatch_without_token_cap(self):
@@ -92,7 +97,7 @@ class Protocol(unittest.TestCase):
             row["reward"] = int(int(i.split("-")[1]) < num)
             return row
 
-        for method, k, n in [("ours", 1, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
+        for method, k, n in [("ours", 2, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
             directory = self.root / method
             config = cfg(method, repeats=k)
             if method == "ours":

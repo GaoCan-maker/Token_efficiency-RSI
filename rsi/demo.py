@@ -42,8 +42,9 @@ def reply(key, body):
         data = __import__("json").loads(body["messages"][1]["content"])
         if "/predict/" in key:
             obj = {
-                "probabilities": {
-                    i: (0.95 if not v["reward"] else 0.01) for i, v in data["tasks"].items()
+                "success_count_pmf": {
+                    i: ([0.05, 0, 0.95] if not v["parent_score"] else [0.01, 0, 0.99])
+                    for i, v in data["tasks"].items()
                 }
             }
         elif "/diagnose/" in key:

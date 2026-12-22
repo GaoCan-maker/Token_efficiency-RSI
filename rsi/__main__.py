@@ -7,7 +7,9 @@ from pathlib import Path
 
 from . import demo
 from .baselines import AHE, MetaHarness
+from .credentials import KeyUnavailable
 from .model import MODEL, REASONING_EFFORT, THINKING, URL, Client
+from .sampling import SEARCH_REPEATS
 from .search import MAX_ROUNDS, Run, Serial, brief, scores
 from .storage import Ledger, encode, fingerprint, read, slug, tree, write
 
@@ -24,6 +26,10 @@ METHODS = {
 def search_settings(method, rounds, repeats):
     if type(rounds) is not int or not 1 <= rounds <= MAX_ROUNDS:
         raise ValueError(f"expected 1..{MAX_ROUNDS} rounds")
+    if type(repeats) is not int or repeats not in (1, 2):
+        raise ValueError("repeats must be 1 or 2")
+    if METHODS[method] is Serial and repeats != SEARCH_REPEATS:
+        raise ValueError("serial evolution requires two attempts per selected task")
     initial = METHODS[method].count_initial
     return dict(
         method=method,
@@ -40,9 +46,7 @@ def search_settings(method, rounds, repeats):
 
 
 def config(args):
-    repeats = args.repeats or (2 if args.method in ("ahe", "meta") else 1)
-    if args.method in ("ours", "no-stop", "full", "random") and repeats != 1:
-        raise ValueError("Serial policies require one execution per task")
+    repeats = args.repeats or SEARCH_REPEATS
     if not 1 <= args.batch_size <= 32:
         raise ValueError("batch size must be in 1..32")
     return search_settings(args.method, args.rounds, repeats) | dict(
@@ -74,7 +78,7 @@ def build_id():
 def run_search(root, cfg, transport=None, retry=False):
     if cfg.get("budget") is not None:
         raise ValueError("search uses --rounds. Token budgets apply only to assess and audit")
-    cfg = cfg | search_settings(cfg["method"], cfg["rounds"], cfg["repeats"])
+    cfg = cfg | search_settings(cfg["method"], cfg["rounds"], cfg.get("repeats", SEARCH_REPEATS))
     with lock_file(root):
         ledger = Ledger(root / "ledger.sqlite")
         if cfg["mode"] == "demo":
@@ -114,6 +118,7 @@ def assess(root, args):
             dict(
                 sha256=tree(source),
                 split=read("locks/splits.json")[args.split],
+                repeats=1,
                 budget=args.budget,
                 runner=build_id(),
                 model=MODEL,
@@ -164,6 +169,7 @@ def run_audit(root, args):
                 final_hash=fingerprint(final),
                 config_hash=fingerprint(cfg),
                 state_hash=fingerprint(read(root / "state.json")),
+                repeats=cfg["repeats"],
                 budget=args.budget,
                 thinking=THINKING,
                 reasoning_effort=REASONING_EFFORT,
@@ -199,7 +205,12 @@ def main():
     )
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--repeats", type=int, choices=[1, 2])
+    p.add_argument(
+        "--repeats",
+        type=int,
+        choices=[1, 2],
+        help="Two runs per search task. Meta/AHE can also use one for diagnostics.",
+    )
     p.add_argument("--split", choices=["terminal100", "deep113"])
     p.add_argument("--retry-invalid", action="store_true")
     group = p.add_mutually_exclusive_group()
@@ -209,8 +220,10 @@ def main():
     test = args.method == "assess"
     if test != bool(args.split) or (args.method in ("audit", "assess") and args.demo):
         p.error("only assess requires --split. Audit and assess accept frozen real runs only")
-    if args.method in ("assess", "audit") and args.repeats == 2:
-        p.error("evaluation and audit use one trial per task")
+    if test and args.repeats == 2:
+        p.error("held-out evaluation uses one trial per task")
+    if args.repeats == 1 and (args.method == "audit" or METHODS.get(args.method) is Serial):
+        p.error("serial evolution and audit use two trials per task")
     search = args.method in METHODS
     if search and args.budget is not None:
         p.error("evolution uses --rounds. --budget is only accepted for assess and audit")
@@ -227,21 +240,22 @@ def main():
             model=MODEL,
             thinking=THINKING,
             reasoning_effort=REASONING_EFFORT,
-            repeats=1,
+            repeats=1 if test else SEARCH_REPEATS,
             budget=args.budget,
         )
     )
     if not (args.execute or args.demo):
         print(encode(cfg | dict(mode="preview", run=str(root), split=args.split or "tb89")))
         return
-    if args.execute and not os.environ.get("DEEPSEEK_API_KEY"):
-        p.error("DEEPSEEK_API_KEY not set")
-    if test:
-        result = assess(root, args)
-    elif args.method == "audit":
-        result = run_audit(root, args)
-    else:
-        result = run_search(root, cfg, retry=args.retry_invalid)
+    try:
+        if test:
+            result = assess(root, args)
+        elif args.method == "audit":
+            result = run_audit(root, args)
+        else:
+            result = run_search(root, cfg, retry=args.retry_invalid)
+    except KeyUnavailable as exc:
+        p.error(str(exc))
     print(encode({k: v for k, v in result.items() if k != "tasks"}))
 
 

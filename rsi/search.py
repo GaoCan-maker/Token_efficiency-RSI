@@ -5,15 +5,30 @@ from pathlib import Path
 
 from .edits import Versions, files, propose
 from .model import InvalidAction
-from .sampling import design, draw, estimate, improved, should_complete
+from .sampling import (
+    SEARCH_REPEATS,
+    TARGET_COST_FRACTION,
+    design,
+    draw,
+    estimate,
+    improved,
+    normalize_distribution,
+    second_moment,
+    should_complete,
+    weights,
+)
 from .storage import BudgetStop, encode, read, slug, tree, write
 
 MAX_ROUNDS = 10
 
-PREDICT = """Estimate the probability that a harness edit changes the binary outcome on each task.
-A previous failure can become success. A previous success can regress. Look at executed lines,
-the task goal, command history and tool errors. Estimate changes, not probability of success.
-Return JSON {"probabilities":{"exact_id":0.12}} with a numeric value in [0,1] for every ID.
+PREDICT = """For each task, predict how many of the edited harness's TWO new runs will succeed.
+You receive both observed parent attempts, their mean score, and the code diff. Consider
+the task goal, executed lines, commands, errors and trial-to-trial variation. Even an
+unaffected task may change score by chance. Allow both improvements and regressions.
+Return JSON {"success_count_pmf":{"exact_id":[0.15,0.35,0.50]}} for EVERY supplied ID.
+In order, the three probabilities are for exactly zero, one, and two successes out of two
+new attempts. Each number must be in [0,1] and the three probabilities must sum to one.
+Predict the count directly. Do not assume the two outcomes are independent.
 Use only the given observations and diff. Do not solve tasks or recommend edits.
 near_edit lists previously executed Python lines touched by or adjacent to each edit.
 No overlap is inconclusive, especially for new paths, templates, and initialization."""
@@ -51,6 +66,27 @@ def scores(rows):
 
 def cost(rows):
     return sum(t["tokens"] for ts in rows.values() for t in ts)
+
+
+def prediction_input(base, trials, context):
+    """Keep both traces aligned to their own parent line coverage. Send the shared goal once."""
+    if len(trials) != SEARCH_REPEATS:
+        raise ValueError("prediction requires two parent attempts")
+    attempts = []
+    for rep, t in enumerate(trials):
+        evidence = dict(t["evidence"])
+        evidence.pop("goal", None)
+        hits = {}
+        if context and "trial" in t:
+            where = base / str(rep) / Path(t["trial"]).parent / "lines.json"
+            if where.is_file():
+                hits = overlap(context, read(where))
+        attempts.append(evidence | dict(repeat=rep, reward=t["reward"], near_edit=hits))
+    return dict(
+        goal=trials[0]["evidence"].get("goal", ""),
+        parent_score=sum(t["reward"] for t in trials) / SEARCH_REPEATS,
+        attempts=attempts,
+    )
 
 
 def brief(rows):
@@ -158,30 +194,15 @@ class Run:
             ids = self.tasks[start : start + self.cfg["batch_size"]]
 
             def check(o):
-                q = o["probabilities"]
-                if not isinstance(q, dict) or set(q) != set(ids):
+                distributions = o["success_count_pmf"]
+                if not isinstance(distributions, dict) or set(distributions) != set(ids):
                     raise ValueError("IDs must match exactly")
-                if any(type(p) not in (int, float) or not 0 <= p <= 1 for p in q.values()):
-                    raise ValueError("invalid probability")
-                return q
+                return {i: normalize_distribution(distributions[i]) for i in ids}
 
-            batch = {}
-            for i in ids:
-                row = before[i][0]
-                hits = {}
-                if context and "trial" in row:
-                    where = (
-                        self.root
-                        / "results"
-                        / parent
-                        / i
-                        / "0"
-                        / Path(row["trial"]).parent
-                        / "lines.json"
-                    )
-                    if where.is_file():
-                        hits = overlap(context, read(where))
-                batch[i] = row["evidence"] | dict(reward=row["reward"], near_edit=hits)
+            batch = {
+                i: prediction_input(self.root / "results" / parent / i, before[i], context)
+                for i in ids
+            }
             out.update(
                 self.client.json(
                     f"{label}/predict/{start}",
@@ -213,6 +234,7 @@ class Run:
             round_limit=self.cfg["rounds"],
             initial_counts_as_round=self.count_initial,
             candidate_rounds=len(s["history"]),
+            repeats=self.cfg["repeats"],
             search_score=sum(scores(self.measured(best)).values()) / len(self.tasks),
             tokens=self.ledger.total,
             usage=self.ledger.usage(),
@@ -284,6 +306,11 @@ class Run:
 
 
 class Serial(Run):
+    def __init__(self, directory, config, client, executor, seed):
+        if config["repeats"] != SEARCH_REPEATS:
+            raise ValueError("serial evolution requires two attempts per selected task")
+        super().__init__(directory, config, client, executor, seed)
+
     def should_stop(self):
         s = self.state
         return (
@@ -312,28 +339,44 @@ class Serial(Run):
             version=v,
             parent=current,
             reason=meta["proposal"]["reason"],
-            old_correct=sum(old.values()),
+            parent_score_sum=sum(old.values()),
+            parent_pass_rate=sum(old.values()) / len(old),
         )
         if method == "full":
             after = self.evaluate(v, self.tasks, "full")
         else:
-            c = {i: prior[i][0]["tokens"] for i in self.tasks}
+            c = {i: sum(t["tokens"] for t in prior[i]) for i in self.tasks}
+            pmf = moments = w = None
             if method == "random":
-                q = None
-                pi = dict.fromkeys(self.tasks, 0.4)
+                pi = dict.fromkeys(self.tasks, TARGET_COST_FRACTION)
             else:
-                q = self.predict(v, prior, meta["diff"])
-                pi = design(c, q)
+                pmf = self.predict(v, prior, meta["diff"])
+                moments = {i: second_moment(old[i], pmf[i]) for i in self.tasks}
+                w = weights(c, moments)
+                pi = design(c, moments)
             sample = draw(pi, f"{self.cfg['seed']}:{v}")
-            plan = dict(cost=c, q=q, pi=pi, sample=sample)
+            plan = dict(
+                parent=current,
+                repeats=SEARCH_REPEATS,
+                parent_scores=old,
+                cost=c,
+                success_count_pmf=pmf,
+                second_moment=moments,
+                weight=w,
+                pi=pi,
+                sample=sample,
+                expected_sample_tokens=sum(c[i] * pi[i] for i in self.tasks),
+            )
             write(self.root / "plans" / f"{v}.json", plan, locked=True)
             after = self.evaluate(v, sample, "sample")
             partial = scores(after)
             g = estimate(old, partial, pi)
             info.update(
                 sampled=len(sample),
+                sampled_rollouts=len(sample) * SEARCH_REPEATS,
                 gain_estimate=g,
-                rescued=sum(partial[i] > old[i] for i in sample),
+                pass_rate_gain_estimate=g / len(old),
+                improved_tasks=sum(partial[i] > old[i] for i in sample),
                 regressed=sum(partial[i] < old[i] for i in sample),
             )
             if should_complete(old, partial, pi):
@@ -341,7 +384,11 @@ class Serial(Run):
             elif len(sample) < len(old):
                 return info | dict(status="screened_out")
         actual = scores(after)
-        info.update(new_correct=sum(actual.values()), completed=[v])
+        info.update(
+            candidate_score_sum=sum(actual.values()),
+            candidate_pass_rate=sum(actual.values()) / len(actual),
+            completed=[v],
+        )
         if improved(old, actual):
             return info | dict(status="accepted", best=v, current=v, accepted_at=self.ledger.total)
         return info | dict(status="rejected")

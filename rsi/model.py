@@ -1,8 +1,8 @@
 """DeepSeek official Chat Completions. One provider and one cost meter for all roles."""
 
 import json
-import os
 
+from .credentials import deepseek_key
 from .storage import BudgetStop, encode
 
 URL = "https://api.deepseek.com/chat/completions"
@@ -15,17 +15,16 @@ MAX_COMPLETION_TOKENS = 8192
 class Client:
     def __init__(self, ledger, transport=None):
         self.ledger = ledger
+        self._api_key = deepseek_key() if transport is None else None
         self.transport = transport or self._send
 
-    @staticmethod
-    def _send(key, body):
+    def _send(self, key, body):
         import httpx
 
-        token = os.environ["DEEPSEEK_API_KEY"]
         reply = httpx.post(
             URL,
             json=body,
-            headers={"Authorization": "Bearer " + token},
+            headers={"Authorization": "Bearer " + self._api_key},
             timeout=240,
             follow_redirects=False,
             trust_env=False,

@@ -97,7 +97,7 @@ class Baselines(unittest.TestCase):
         self.assertEqual(o["rounds"], 3)
         self.assertEqual(o["candidate_rounds"], 2)
         self.assertEqual(o["search_score"], 0.95)
-        self.assertEqual(o["usage"]["full"]["calls"], 40)
+        self.assertEqual(o["usage"]["full"]["calls"], 80)
 
     def test_ahe_attribution(self):
         d = transition(

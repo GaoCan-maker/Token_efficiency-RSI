@@ -94,7 +94,7 @@ def respond(key, body):
 def run(method):
     dest = Path(tempfile.mkdtemp(prefix="loop-" + method + "-", dir="smoke"))
     print("Testing", method, dest, flush=True)
-    cfg = dict(method=method, repeats=1, rounds=2 if method == "ahe" else 1, batch_size=8, seed=42)
+    cfg = dict(method=method, repeats=2, rounds=2 if method == "ahe" else 1, batch_size=8, seed=42)
     ledger = Ledger(dest / "bill.sqlite")
     client = Client(ledger, respond)
     seed = Path("harnesses/H0/agent_impl")
@@ -102,7 +102,12 @@ def run(method):
     driver = METHODS[method](dest, cfg, client, ToyDocker(client), seed)
     final = driver.start()
     assert final["version"] == "v0001" and final["search_score"] == 1, final
-    assert driver.measured("H0")[TASK][0]["reward"] == 0
+    assert [t["reward"] for t in driver.measured("H0")[TASK]] == [0, 0]
+    assert [t["reward"] for t in driver.measured("v0001")[TASK]] == [1, 1]
+    if method == "ours":
+        plan = read(dest / "plans/v0001.json")
+        assert plan["cost"][TASK] == final["c0"] == final["usage"]["initial"]["tokens"]
+        assert plan["second_moment"][TASK] == 0.95
     assert final["tokens"] == 62 * sum(v["calls"] for v in final["usage"].values())
     assert all(v["reasoning"] == 8 * v["calls"] for v in final["usage"].values())
     assert final["rounds"] == cfg["rounds"] and final["candidate_rounds"] == 1

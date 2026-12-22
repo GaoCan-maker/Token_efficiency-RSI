@@ -20,7 +20,7 @@ def cfg(method="ours", **kw):
         dict(
             mode="demo",
             method=method,
-            repeats=1,
+            repeats=2,
             batch_size=8,
             budget=None,
             rounds=10,
@@ -94,10 +94,11 @@ class Search(unittest.TestCase):
         out = run_search(self.root, cfg())
         self.assertEqual(out["reason"], "stagnation")
         self.assertEqual(out["version"], "v0001")
-        self.assertEqual(out["c0"], 22500)
+        self.assertEqual(out["c0"], 45000)
         self.assertEqual(
-            out["usage"]["complete"]["calls"] + len(read(self.root / "plans/v0001.json")["sample"]),
-            10,
+            out["usage"]["complete"]["calls"]
+            + 2 * len(read(self.root / "plans/v0001.json")["sample"]),
+            20,
         )
         state = read(self.root / "state.json")
         self.assertEqual(state["history"][1]["status"], "screened_out")
@@ -136,10 +137,10 @@ class Search(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run_search(self.root, cfg())
         db = Ledger(self.root / "ledger.sqlite")
-        self.assertEqual(db.total, 6 * 2250)
+        self.assertEqual(db.total, 12 * 2250)
         db.cancel_unbilled(db.pending()[0])
         out = run_search(self.root, cfg())
-        self.assertEqual(out["usage"]["initial"]["calls"], 10)
+        self.assertEqual(out["usage"]["initial"]["calls"], 20)
 
     def test_ablations(self):
         for m in ["full", "random", "no-stop"]:
@@ -147,7 +148,7 @@ class Search(unittest.TestCase):
             self.assertEqual(r["rounds"], 3)
             self.assertEqual("predict" in r["usage"], m == "no-stop")
             if m == "full":
-                self.assertEqual(r["usage"]["full"]["calls"], 30)
+                self.assertEqual(r["usage"]["full"]["calls"], 60)
 
     def test_independent_audit(self):
         cfg_run = cfg()
@@ -162,7 +163,7 @@ class Search(unittest.TestCase):
         self.assertEqual(read(src / "final.json"), final)
         self.assertEqual(
             client.ledger.usage()["audit"]["calls"],
-            sum(r["extra_tasks"] for r in result["details"]),
+            2 * sum(r["extra_tasks"] for r in result["details"]),
         )
         self.assertEqual(audit(src, dest, cfg_run, client, backend), result)
 
