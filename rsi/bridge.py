@@ -3,9 +3,11 @@
 import asyncio
 import json
 import os
+import select
 import subprocess
 import sys
 import sysconfig
+import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
@@ -15,6 +17,7 @@ from harbor.agents.base import BaseAgent
 from infra.cleanup import trial_resources, worker_label
 from infra.runtime import ensure_tmux
 
+from .benchmark import RETRY_DELAYS, EnvironmentSetupError
 from .model import InvalidAction
 from .storage import encode, read, write
 
@@ -78,27 +81,50 @@ def command(name, source):
     ]
 
 
+def _validate_once(source, log):
+    """Keep Docker startup and shutdown delays out of the import verdict."""
+    name = "rsi-validate-" + uuid.uuid4().hex[:16]
+    with (
+        trial_resources(),
+        subprocess.Popen(
+            command(name, source) + ["--validate"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=log,
+            bufsize=0,
+        ) as proc,
+    ):
+        try:
+            if not select.select([proc.stdout], [], [], 180)[0] or proc.stdout.read(1) != b"!":
+                raise EnvironmentSetupError("Validation worker did not start")
+            try:
+                output, _ = proc.communicate(timeout=90)
+            except subprocess.TimeoutExpired as exc:
+                if (exc.stdout or b"").strip() == b'{"op": "valid"}':
+                    raise EnvironmentSetupError("Validation container teardown timed out") from exc
+                raise InvalidAction("candidate import timed out") from exc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+                # trial_resources() owns the container even if its Docker CLI died.
+    if proc.returncode in (125, 126, 127, 137):
+        raise EnvironmentSetupError(f"Validation container exited with {proc.returncode}")
+    if proc.returncode or output.strip() != b'{"op": "valid"}':
+        raise InvalidAction("candidate failed the isolated import check, see preflight.log")
+
+
 def validate(source):
     """Exercise import and constructor without providing a task, network or API."""
-    name = "rsi-validate-" + uuid.uuid4().hex[:16]
-    dest = source.parent / "preflight.log"
-    with trial_resources(), dest.open("wb") as log:
-        try:
-            result = subprocess.run(
-                command(name, source) + ["--validate"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=log,
-                timeout=90,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
-            raise InvalidAction("candidate import timed out") from exc
-    if result.returncode in (125, 126, 127, 137):
-        raise RuntimeError(f"Check Docker before retrying: {dest}")
-    if result.returncode or result.stdout.strip() != b'{"op": "valid"}':
-        raise InvalidAction(f"candidate failed the isolated import check, see {dest.name}")
+    with (source.parent / "preflight.log").open("ab", buffering=0) as log:
+        for n in range(len(RETRY_DELAYS) + 1):
+            try:
+                return _validate_once(source, log)
+            except EnvironmentSetupError as exc:
+                log.write(f"\n{exc}\n".encode())
+                if n == len(RETRY_DELAYS):
+                    raise
+                time.sleep(RETRY_DELAYS[n])
 
 
 def messages(raw):

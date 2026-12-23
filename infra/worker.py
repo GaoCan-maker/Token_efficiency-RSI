@@ -63,6 +63,10 @@ async def run():
     import litellm
 
     litellm.acompletion = complete
+    if "--validate" in sys.argv:
+        # The host starts the candidate timer only once Docker and Litellm are ready.
+        channel.write("!")
+        channel.flush()
     from agent_impl import Terminus2
     from harbor.models.agent.context import AgentContext
 
