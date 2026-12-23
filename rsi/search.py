@@ -17,7 +17,7 @@ from .sampling import (
     should_complete,
     weights,
 )
-from .storage import BudgetStop, encode, read, slug, tree, write
+from .storage import BudgetStop, GradingError, encode, read, slug, tree, write
 
 MAX_ROUNDS = 10
 
@@ -126,6 +126,8 @@ class Run:
         if not set(tasks) <= set(self.tasks) or len(tasks) != len(set(tasks)):
             raise ValueError("invalid task selection")
         rows = {}
+        deferred = {}
+        consecutive = 0
         for i in sorted(tasks):
             trials = []
             for rep in range(self.cfg["repeats"]):
@@ -136,12 +138,33 @@ class Run:
                     if self.ledger.exhausted:
                         raise BudgetStop
                     key = f"{version}/{i}/{rep}"
-                    t = self.executor.run(base, i, d, key, stage)
+                    try:
+                        t = self.executor.run(base, i, d, key, stage)
+                    except GradingError as exc:
+                        if getattr(self.executor, "split", None) != "tb89" or self.ledger.pending():
+                            raise
+                        # Save all other valid receipts, but never rank incomplete results.
+                        deferred[key] = str(exc)
+                        write(d / "unscored.json", dict(key=key, error=str(exc)))
+                        print(f"[unscored] {key}: {exc}", flush=True)
+                        consecutive += 1
+                        if consecutive >= 2:
+                            raise GradingError(
+                                f"Successive grading failures: {list(deferred)}"
+                            ) from exc
+                        break
                     if t["reward"] not in (0, 1) or t["tokens"] < 0:
                         raise ValueError("invalid measurement")
                     write(p, t, locked=True)
+                    if (d / "unscored.json").exists():
+                        write(d / "unscored.json", read(d / "unscored.json") | {"resolved": True})
+                    consecutive = 0
                 trials.append(read(p))
             rows[i] = trials
+        if deferred:
+            raise GradingError(
+                f"Scoring paused before selection. Inspect unscored attempts: {list(deferred)}"
+            )
         return rows
 
     def measured(self, v):

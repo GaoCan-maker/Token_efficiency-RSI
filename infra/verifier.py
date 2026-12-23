@@ -1,0 +1,140 @@
+"""Harbor's original shared verifier, with isolated, verifier-only dependency staging."""
+
+import asyncio
+import re
+import secrets
+
+from harbor.verifier.verifier import Verifier
+
+from .grading import CACHE, dependency_failure, digest, manifest
+
+# Keep package indexes, git routing and the installer local to the grader process.
+# The task image, test.sh, test code and agent environment are unchanged.
+PREPARE = r"""
+set -eu
+cd "$1"
+if [ -d apt ]; then
+    mkdir -p lists/partial
+    echo "deb [trusted=yes] file:$PWD/apt ./" > sources.list
+    cat > apt.conf <<EOF
+Dir::Etc::sourcelist "$PWD/sources.list";
+Dir::Etc::sourceparts "-";
+Dir::State::lists "$PWD/lists";
+Acquire::Languages "none";
+EOF
+fi
+if [ -f install.sh ]; then
+    cat > cache.bash <<'EOF'
+curl() {
+    if [ "$#" = 2 ] && [ "$2" = https://astral.sh/uv/0.9.5/install.sh ]; then
+        command curl "$1" "file://$HE_STAGE/install.sh"
+    else
+        command curl "$@"
+    fi
+}
+EOF
+fi
+for archive in cpython-*.tgz; do
+    [ -f "$archive" ] || continue
+    target="python/$(basename "$archive" .tgz)"
+    mkdir -p "$target"
+    tar -xzf "$archive" -C "$target" --strip-components=1
+    "$target/bin/python3" -V
+done
+if [ -f pyknotid.bundle ]; then
+    git clone -q --bare pyknotid.bundle repo.git
+    git --git-dir=repo.git cat-file -e 0.5.3:tests
+fi
+"""
+
+
+def options(profile, dest):
+    env = {"UV_HTTP_RETRIES": "3", "UV_HTTP_TIMEOUT": "45", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    if "installer" in profile:
+        env.update(BASH_ENV=dest + "/cache.bash", HE_STAGE=dest)
+    if "apt" in profile:
+        env["APT_CONFIG"] = dest + "/apt.conf"
+    if "python" in profile:
+        env["UV_PYTHON_INSTALL_DIR"] = dest + "/python"
+    if "wheels" in profile:
+        if "python" in profile:
+            env.update(UV_NO_INDEX="1", UV_FIND_LINKS=dest + "/wheels", UV_OFFLINE="1")
+        else:
+            env.update(PIP_NO_INDEX="1", PIP_FIND_LINKS=dest + "/wheels")
+    if "git" in profile:
+        env.update(
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0=f"url.file://{dest}/repo.git.insteadOf",
+            GIT_CONFIG_VALUE_0="https://github.com/SPOCKnots/pyknotid.git",
+        )
+    return env
+
+
+async def stage(environment, profile, dest):
+    async def run(command):
+        result = await environment.exec(command=command, user="root")
+        if result.return_code:
+            raise RuntimeError(
+                "verifier cache preparation failed: " + str(result.stderr or result.stdout)[-500:]
+            )
+
+    await run(f"mkdir -m 755 {dest}")
+    for name, sha in profile.items():
+        if name == "script":
+            continue
+        if not re.fullmatch("[a-f0-9]{64}", sha):
+            raise ValueError("invalid verifier layer digest")
+        archive = f"{dest}/{sha}.tar"
+        await environment.upload_file(CACHE / sha, archive)
+        await run(
+            f"cd {dest} && echo '{sha}  {archive}' | sha256sum -c - && tar xf {archive} && rm -- {archive}"
+        )
+    await run(f"set -- {dest}\n" + PREPARE)
+
+
+class CachedVerifier(Verifier):
+    def __init__(self, *, pinned_profile=None, **kwargs):
+        super().__init__(**kwargs)
+        self.pinned_profile = pinned_profile
+
+    async def verify(self):
+        script = self.task.paths.tests_dir / "test.sh"
+        name = script.parent.parent.name
+        profile = self.pinned_profile
+        if profile is None:
+            profile = manifest().get(name)
+        if not profile:
+            return await super().verify()
+        if digest(script) != profile["script"]:
+            raise ValueError("verifier cache mismatch: " + name)
+        logs = self.trial_paths.verifier_dir
+        logs.mkdir(parents=True, exist_ok=True)
+        # Retry only the setup. No agent call, test or scored trial is replayed here.
+        for n in range(3):
+            dest = "/tmp/he-grader-" + secrets.token_hex(12)
+            try:
+                await stage(self.environment, profile, dest)
+                break
+            except (OSError, RuntimeError) as exc:
+                (logs / f"staging-{n}.txt").write_text(str(exc))
+                if n == 2:
+                    raise
+                await asyncio.sleep(2**n)
+        self.override_env.update(options(profile, dest))
+        (logs / "staging.txt").write_text(" ".join(sorted(profile)) + "\n")
+        for n in range(3):
+            result = await super().verify()
+            if result.rewards.get("reward") != 0:
+                return result
+            reason = dependency_failure(self.trial_paths.trial_dir)
+            output = logs / "test-stdout.txt"
+            if not reason or n == 2 or (logs / "ctrf.json").exists() or not output.is_file():
+                return result
+            text = output.read_text(errors="replace")
+            # Only a demonstrable bootstrap failure is retryable. Do not give the
+            # agent another chance, nor retry a failed assertion or a test timeout.
+            if "test session starts" in text or re.search(r"(?m)^(FAILED |ERROR tests/)", text):
+                return result
+            (logs / f"bootstrap-{n}.txt").write_text(text)
+            await asyncio.sleep(2**n)
+        raise AssertionError("unreachable")

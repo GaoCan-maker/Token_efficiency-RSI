@@ -92,6 +92,7 @@ def run_search(root, cfg, transport=None, retry=False):
 
             client = Client(ledger, transport)
             backend = Benchmark(client, "tb89", retry)
+            cfg = cfg | {"grader_cache": fingerprint(backend.grader_cache)}
             seed = Path("harnesses/H0/agent_impl")
             if tree(seed) != read("locks/seed.json")["sha256"]:
                 raise ValueError("H0 drift")

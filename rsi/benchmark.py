@@ -7,11 +7,17 @@ import time
 from pathlib import Path
 
 from infra.cleanup import reap_abandoned, trial_resources
-from infra.grading import dependency_failure, terminal_config, terminal_pool_config
+from infra.grading import (
+    check_cache,
+    dependency_failure,
+    manifest,
+    terminal_config,
+    terminal_pool_config,
+)
 from infra.staging import offline_copy
 
 from .model import MODEL
-from .storage import encode, read, tree
+from .storage import GradingError, encode, read, tree
 
 
 class EnvironmentSetupError(RuntimeError):
@@ -156,12 +162,26 @@ async def _trial(job, source, env, v, name):
                 raise EnvironmentSetupError(
                     f"{error.exception_type}: {error.exception_message[:500]} ({trial})"
                 )
-            raise RuntimeError(f"Unscored trial: {trial}")
+            reason = error.exception_type if error else "missing verifier result"
+            trial_log = trial / "trial.log"
+            if trial_log.is_file() and "Verifier execution timed out" in trial_log.read_text(
+                errors="replace"
+            ):
+                reason = "VerifierTimeoutError"
+            raise GradingError(f"Unscored trial ({reason}): {trial}")
         reward = result.verifier_result.rewards.get("reward")
         if reward not in (0, 1):
-            raise RuntimeError("nonbinary or missing reward")
-        if not reward and dependency_failure(trial):
-            raise RuntimeError(f"dependency failure: {trial}")
+            raise GradingError(f"nonbinary or missing reward: {trial}")
+        script = source / "tests/test.sh"
+        expected = (
+            v.get("import_path") == "infra.verifier:CachedVerifier"
+            and script.is_file()
+            and "--ctrf /logs/verifier/ctrf.json" in script.read_text(errors="replace")
+        )
+        if not reward or expected:
+            reason = dependency_failure(trial, expect_pytest=expected)
+            if reason:
+                raise GradingError(f"Invalid verifier ({reason}): {trial}")
         return int(reward), trial
     finally:
         ACTIVE.reset(token)
@@ -182,6 +202,8 @@ class Benchmark:
             self.env, self.verifier = {"import_path": "infra.runtime:OfflineDocker"}, {}
         elif split == "tb89":
             self.env, self.verifier = terminal_config()
+            self.grader_cache = manifest()
+            check_cache(self.grader_cache, self.tasks)
         else:
             self.env, self.verifier = terminal_pool_config()
 
@@ -191,6 +213,10 @@ class Benchmark:
         src = Path(self.tasks[i]["path"]).resolve()
         if tree(src) != self.tasks[i]["sha256"]:
             raise ValueError("changed task")
+        verifier = self.verifier
+        if verifier.get("import_path") == "infra.verifier:CachedVerifier":
+            # Freeze the profile selected at startup, even if someone repacks the cache.
+            verifier = verifier | {"kwargs": {"pinned_profile": self.grader_cache.get(i, {})}}
         attempt = len(list(d.glob("attempt-*")))
         if attempt and not self.retry:
             raise RuntimeError(f"Inspect interrupted trial {d} before using --retry-invalid")
@@ -201,8 +227,11 @@ class Benchmark:
             print(f"[{stage}] {key}, attempt {index + 1}", flush=True)
             job = Job(self.client, f"{key}/{index}", stage, base, dest)
             try:
-                reward, trial = asyncio.run(run_trial(job, src, self.env, self.verifier))
+                reward, trial = asyncio.run(run_trial(job, src, self.env, verifier))
                 break
+            except GradingError as exc:
+                (dest / "verifier-error.txt").write_text(str(exc), encoding="utf8")
+                raise
             except EnvironmentSetupError as exc:
                 (dest / "setup-error.txt").write_text(str(exc), encoding="utf8")
                 if job.calls or self.client.ledger.pending() or n == len(RETRY_DELAYS):

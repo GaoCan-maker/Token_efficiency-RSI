@@ -13,6 +13,10 @@ class BudgetStop(Exception):
     """The run cannot safely issue a further call."""
 
 
+class GradingError(RuntimeError):
+    """Invalid measurement. Never publish a zero or silently rerun the paid agent."""
+
+
 def slug(s):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,72}", s):
         raise ValueError(f"invalid identifier {s!r}")
