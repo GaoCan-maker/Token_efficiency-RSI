@@ -13,6 +13,27 @@ from .grading import CACHE, dependency_failure, digest, manifest
 PREPARE = r"""
 set -eu
 cd "$1"
+if [ -f regression.zip ]; then
+    mkdir -p fixture
+    cat > fixture/sitecustomize.py <<'EOF'
+import sys
+from pathlib import Path
+
+if Path(sys.argv[0]).name == "pytest":
+    import urllib.request as request
+
+    class FixtureCache(request.BaseHandler):
+        def default_open(self, req):
+            url = "https://github.com/davidwagner/html-sanitizer-testbed/archive/refs/heads/master.zip"
+            if req.full_url == url and req.get_method() == "GET":
+                archive = Path(__file__).resolve().parents[1] / "regression.zip"
+                response = self.parent.open(archive.as_uri())
+                response.code, response.msg = 200, "OK"
+                return response
+
+    request.install_opener(request.build_opener(FixtureCache()))
+EOF
+fi
 if [ -d apt ]; then
     mkdir -p lists/partial
     echo "deb [trusted=yes] file:$PWD/apt ./" > sources.list
@@ -80,6 +101,8 @@ def options(profile, dest):
         env.update(BASH_ENV=dest + "/cache.bash", HE_STAGE=dest)
     if "apt" in profile:
         env["APT_CONFIG"] = dest + "/apt.conf"
+    if "regression" in profile:
+        env["PYTHONPATH"] = dest + "/fixture"
     if "python" in profile:
         env["UV_PYTHON_INSTALL_DIR"] = dest + "/python"
     if "wheels" in profile:

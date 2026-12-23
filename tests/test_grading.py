@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -87,6 +88,26 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
             self.assertEqual(env["GIT_CONFIG_VALUE_0"], "https://github.com/" + remote)
             self.assertEqual(env["GIT_CONFIG_KEY_0"], "url./tmp/check/repo.git.insteadOf")
+
+    def test_fixture_cache_for_pytest_only(self):
+        (self.base / "regression.zip").write_bytes(b"fixture")
+        subprocess.run(["bash", "-c", PREPARE, "prepare", str(self.base)], check=True)
+        env = os.environ | options({"regression": "ok"}, str(self.base))
+        tool = self.base / "pytest"
+        tool.write_text(
+            "import urllib.request as u\n"
+            "url='https://github.com/davidwagner/html-sanitizer-testbed/archive/refs/heads/master.zip'\n"
+            "assert u._opener is not None\n"
+            "assert u.urlopen(url).read()==b'fixture'\n"
+            "assert u.urlopen('data:,other').read()==b'other'\n"
+        )
+        subprocess.run([sys.executable, str(tool)], env=env, check=True)
+        subprocess.run(
+            [sys.executable, "-c", "import urllib.request as u;assert u._opener is None"],
+            env=env,
+            check=True,
+        )
+        self.assertNotIn("PYTHONPATH", options({"installer": "ok"}, "/tmp/check"))
 
     def test_stage_before_grader_installs_git(self):
         (self.base / "repo.git").mkdir()

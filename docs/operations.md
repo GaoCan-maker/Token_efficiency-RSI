@@ -64,6 +64,7 @@ Agent 交卷后，Harbor 才将该题的缓存复制到判题容器，核对摘�
 - MobileSAM 的 wheel 来自判题脚本指定的提交 `34bbbfdface3c18e5221aa7de6032d7220c6c6a1`。把 `mobile_sam-1.0-py3-none-any.whl` 和 `mobile_sam.pt` 一同放进该题的依赖目录。判题时只替换匹配的 Git 安装来源和权重下载地址。
 - `ocaml.git` 和 `fasttext.git` 是本地裸仓库，打包时核对版本和 Git 对象完整性，只保存对象、引用和浅克隆边界。仅在对应题的判题进程里重定向指定仓库的 URL。fastText 的上游脚本未固定提交，本缓存锁定 `1142dc4c4ecbc19cc16eee5cdd28472e689267e6`。
 - 对会在测试中另行运行 `uv sync` 的项目，判题工具的离线选项只对外层 `uvx` 生效。Agent 自己的项目依赖、模型输出或运行中访问的外部服务不属于判题缓存。
+- 判题的 Python 测试也可能下载文件。`overfull-hbox` 在 `apt-tasks/overfull-hbox/` 中额外保存镜像同版的 TeX Live 安装包及更新后的 Packages 索引。`filter-js-from-html` 使用 `downloads/regression.zip`，对应上游快照 `b873b79806e166164533109d1055daac00d4d1d3`。只在该题的 pytest 进程中为这一个数据文件的 GET 请求读取本地副本，保留原始测试和判分逻辑。
 
 ## 目录与恢复
 

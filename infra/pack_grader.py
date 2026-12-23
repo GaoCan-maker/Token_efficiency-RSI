@@ -24,6 +24,8 @@ REPOS = {
 }
 SAM_COMMIT = "34bbbfdface3c18e5221aa7de6032d7220c6c6a1"
 SAM_WEIGHT = "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f"
+REGRESSION_ZIP = "2d6b6599de34df3ebfc76cdbc9f530cb12afcf4cf397f754b077534d0089d287"
+LATEX_DEB = "abab46588cb0071216b440e2f7b1daaba57d768b1e8974e42c0b5a12f1c7b1d0"
 BUILT = {}
 
 
@@ -138,8 +140,14 @@ def profile(src, task):
             raise ValueError("uv installer changed")
         result["installer"] = pack({"install.sh": installer})
     apt = re.findall(r"\bapt-get install -y (.+)", script, re.M)
-    for group in ("apt", "apt-tools", "apt-extra"):
-        folder = src / group / base.replace(":", "-")
+    folders = [src / group / base.replace(":", "-") for group in ("apt", "apt-tools", "apt-extra")]
+    if task.name == "overfull-hbox":
+        # The Python fixture reinstalls this package after test.sh has installed curl.
+        folders = [src / "apt-tasks" / task.name]
+        if digest(folders[0] / "texlive-latex-base_2023.20240207-1_all.deb") != LATEX_DEB:
+            raise ValueError("TeX Live package changed")
+        apt.append("texlive-latex-base")
+    for folder in folders:
         if not apt or not (folder / "Packages").is_file():
             continue
         index = (folder / "Packages").read_text()
@@ -157,6 +165,13 @@ def profile(src, task):
                 }
             )
             break
+    if task.name == "overfull-hbox" and "apt" not in result:
+        raise ValueError("Missing TeX Live package index")
+    if task.name == "filter-js-from-html":
+        fixture = src / "downloads/regression.zip"
+        if digest(fixture) != REGRESSION_ZIP:
+            raise ValueError("HTML regression data changed")
+        result["regression"] = pack({"regression.zip": fixture})
     py = re.search(r"\b(?:uvx|uv venv)\b[^\n]*? -p (3\.\d+)\b", script)
     version = "3.13"
     if py:
