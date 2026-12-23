@@ -3,6 +3,7 @@
 import asyncio
 import re
 import shutil
+import time
 from pathlib import Path
 
 from infra.cleanup import reap_abandoned, trial_resources
@@ -11,6 +12,13 @@ from infra.staging import offline_copy
 
 from .model import MODEL
 from .storage import encode, read, tree
+
+
+class EnvironmentSetupError(RuntimeError):
+    """A retryable failure before any agent execution or grading."""
+
+
+RETRY_DELAYS = (5, 15)
 
 
 def locked_tasks(split):
@@ -113,6 +121,8 @@ async def _trial(job, source, env, v, name):
     from harbor.models.trial.config import TrialConfig
     from harbor.trial.trial import Trial
 
+    from infra.runtime import TerminalDocker
+
     from .bridge import ACTIVE
 
     tc = TrialConfig(
@@ -126,11 +136,26 @@ async def _trial(job, source, env, v, name):
     token = ACTIVE.set(job)
     try:
         t = await Trial.create(tc)
+        if isinstance(t.agent_environment, TerminalDocker):
+            try:
+                await t.agent_environment.prepare_image()
+            except (OSError, RuntimeError) as exc:
+                raise EnvironmentSetupError(f"Image preparation failed: {exc}") from exc
         result = await t.run()
         if job.error is not None:
             raise job.error
         trial = job.dir / tc.trial_name
         if not result.reward_valid:
+            error = result.exception_info
+            if (
+                error is not None
+                and result.environment_setup is not None
+                and result.agent_execution is None
+                and result.verifier_result is None
+            ):
+                raise EnvironmentSetupError(
+                    f"{error.exception_type}: {error.exception_message[:500]} ({trial})"
+                )
             raise RuntimeError(f"Unscored trial: {trial}")
         reward = result.verifier_result.rewards.get("reward")
         if reward not in (0, 1):
@@ -169,11 +194,22 @@ class Benchmark:
         attempt = len(list(d.glob("attempt-*")))
         if attempt and not self.retry:
             raise RuntimeError(f"Inspect interrupted trial {d} before using --retry-invalid")
-        dest = d / f"attempt-{attempt}"
-        dest.mkdir()
-        print(f"[{stage}] {key}, attempt {attempt + 1}", flush=True)
-        job = Job(self.client, f"{key}/{attempt}", stage, base, dest)
-        reward, trial = asyncio.run(run_trial(job, src, self.env, self.verifier))
+        for n in range(len(RETRY_DELAYS) + 1):
+            index = attempt + n
+            dest = d / f"attempt-{index}"
+            dest.mkdir()
+            print(f"[{stage}] {key}, attempt {index + 1}", flush=True)
+            job = Job(self.client, f"{key}/{index}", stage, base, dest)
+            try:
+                reward, trial = asyncio.run(run_trial(job, src, self.env, self.verifier))
+                break
+            except EnvironmentSetupError as exc:
+                (dest / "setup-error.txt").write_text(str(exc), encoding="utf8")
+                if job.calls or self.client.ledger.pending() or n == len(RETRY_DELAYS):
+                    raise
+                delay = RETRY_DELAYS[n]
+                print(f"[environment] {exc}. Retrying in {delay}s", flush=True)
+                time.sleep(delay)
         if job.calls == 0:
             raise RuntimeError("no measured model usage")
         shutil.copyfile(dest / "trace.jsonl", d / "trace.jsonl")

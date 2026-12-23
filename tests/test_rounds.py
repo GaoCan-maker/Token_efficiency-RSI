@@ -39,6 +39,7 @@ class Protocol(unittest.TestCase):
             self.assertEqual(cfg_preview["repeats"], k)
             self.assertEqual(cfg_preview["thinking"], "enabled")
             self.assertEqual(cfg_preview["reasoning_effort"], "high")
+            self.assertEqual(cfg_preview["max_tokens"], 32768)
             self.assertIsNone(cfg_preview["budget"])
             with self.assertRaises(SystemExit):
                 self.cli(name, "--budget", "12345")
@@ -80,6 +81,7 @@ class Protocol(unittest.TestCase):
         def checked(key, body):
             self.assertEqual(body["thinking"], {"type": "enabled"})
             self.assertEqual(body["reasoning_effort"], "high")
+            self.assertEqual(body["max_tokens"], 32768)
             self.assertNotIn("tools", body)
             self.assertNotIn("reasoning_content", json.dumps(body["messages"]))
             response = demo.reply(key, body)

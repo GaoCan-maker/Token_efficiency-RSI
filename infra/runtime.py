@@ -40,13 +40,18 @@ tmux -V""",
 class TerminalDocker(DockerEnvironment):
     """Run each terminal attempt in a fresh Compose project on the same local image."""
 
-    async def start(self, force_build: bool):
-        register_project(self.session_id)
+    async def prepare_image(self):
+        """Resolve the image and wait for the shared build lock before Harbor starts timing."""
         if self._environment_docker_compose_path.exists() or self.extra_docker_compose_paths:
             raise ValueError("shared terminal images require a single Dockerfile environment")
         tag, self.shared_image_id = await shared_image(self.environment_dir)
         self.task_env_config = self.task_env_config.model_copy(update={"docker_image": tag})
         self._env_vars.prebuilt_image_name = tag
+
+    async def start(self, force_build: bool):
+        register_project(self.session_id)
+        if not getattr(self, "shared_image_id", None):
+            raise RuntimeError("Prepare the terminal image before starting the trial")
         await super().start(force_build=False)
 
     async def _run_docker_compose_command(self, command, *args, **kwargs):

@@ -47,6 +47,6 @@ python -m rsi ours --run plan-01
 - `manifests/{tb89,terminal100,deep113}.json` 各含 split 和 tasks 数组。每个任务含 id、path、sha256。锁文件 `locks/splits.json` 记录三份清单的文件哈希，任务目录哈希算法见 `rsi/storage.py`。
 - `locks/base-images.json` 固定 Docker 镜像，`locks/tmux-linux-amd64.tar.gz`、`cache/uv/` 和 `.tmp/` 供容器准备及判题使用。详见 [运行说明](docs/operations.md)。
 
-执行、诊断、预测和提案统一调用 [DeepSeek 官方平台](https://api-docs.deepseek.com/) 的 `deepseek-flash`，开启[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)，推理强度为 `high`。单次请求的生成上限仍为 8192 Token。总用量等于平台报告的输入加输出，缓存命中已包含在输入中，推理 Token 已包含在输出中。两项明细均单列，避免重复计费。
+执行、诊断、预测和提案统一调用 [DeepSeek 官方平台](https://api-docs.deepseek.com/) 的 `deepseek-flash`，开启[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)，推理强度为 `high`。每次请求最多生成 32,768 Token，包含思考和最终回答。总用量等于平台报告的实际输入加输出，缓存命中已包含在输入中，推理 Token 已包含在输出中。两项明细均单列，避免重复计费。
 
 候选在断网的单独 Docker 容器中执行。宿主只转发纯文本模型请求和当前任务环境中的命令。真实轨迹和 API 返回值保存在私有运行目录，不能提交到仓库。请使用独立的实验服务器。容器隔离不能保证任意不受信任程序的安全性。

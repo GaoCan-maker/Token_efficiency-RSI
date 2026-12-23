@@ -9,7 +9,7 @@ URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
 THINKING = "enabled"
 REASONING_EFFORT = "high"
-MAX_COMPLETION_TOKENS = 8192
+MAX_COMPLETION_TOKENS = 32768
 
 
 class Client:
@@ -25,7 +25,7 @@ class Client:
             URL,
             json=body,
             headers={"Authorization": "Bearer " + self._api_key},
-            timeout=240,
+            timeout=httpx.Timeout(600, connect=30),
             follow_redirects=False,
             trust_env=False,
         )

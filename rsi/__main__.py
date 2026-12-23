@@ -8,7 +8,7 @@ from pathlib import Path
 from . import demo
 from .baselines import AHE, MetaHarness
 from .credentials import KeyUnavailable
-from .model import MODEL, REASONING_EFFORT, THINKING, URL, Client
+from .model import MAX_COMPLETION_TOKENS, MODEL, REASONING_EFFORT, THINKING, URL, Client
 from .sampling import SEARCH_REPEATS
 from .search import MAX_ROUNDS, Run, Serial, brief, scores
 from .storage import Ledger, encode, fingerprint, read, slug, tree, write
@@ -40,6 +40,7 @@ def search_settings(method, rounds, repeats):
         budget=None,
         model=MODEL,
         endpoint=URL,
+        max_tokens=MAX_COMPLETION_TOKENS,
         thinking=THINKING,
         reasoning_effort=REASONING_EFFORT,
     )
@@ -122,6 +123,7 @@ def assess(root, args):
                 budget=args.budget,
                 runner=build_id(),
                 model=MODEL,
+                max_tokens=MAX_COMPLETION_TOKENS,
                 thinking=THINKING,
                 reasoning_effort=REASONING_EFFORT,
             ),
@@ -170,6 +172,7 @@ def run_audit(root, args):
                 config_hash=fingerprint(cfg),
                 state_hash=fingerprint(read(root / "state.json")),
                 repeats=cfg["repeats"],
+                max_tokens=MAX_COMPLETION_TOKENS,
                 budget=args.budget,
                 thinking=THINKING,
                 reasoning_effort=REASONING_EFFORT,
@@ -238,6 +241,7 @@ def main():
         else dict(
             method=args.method,
             model=MODEL,
+            max_tokens=MAX_COMPLETION_TOKENS,
             thinking=THINKING,
             reasoning_effort=REASONING_EFFORT,
             repeats=1 if test else SEARCH_REPEATS,
