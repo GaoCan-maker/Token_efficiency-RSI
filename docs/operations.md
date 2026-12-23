@@ -56,6 +56,15 @@ Agent 交卷后，Harbor 才将该题的缓存复制到判题容器，核对摘�
 
 如需迁移环境，复制整个 `cache/tb21-verifier/` 和原有 `cache/uv/`。在实验根目录用 `python -m infra.pack_grader <本地依赖目录> <任务目录> ...` 可从已核验的本地材料重新打包。该命令会原子替换清单，运行中无需调用。依赖目录包含 uv 0.9.5 可执行文件 `uv`、`downloads/` 下的原版安装脚本和指定版本 Python 压缩包、`packages/core` 及版本目录中的 wheel、按基础镜像名组织的 APT 包和 Packages 索引，以及指定标签的裸仓库 `pinned.git`。缓存和实验数据不纳入 Git。
 
+### 大型依赖和外部仓库
+
+每个任务可以在依赖目录的 `packages/tasks/<任务名>/` 保存一套独立的 wheel。若存在这个目录，打包程序只用其中的文件解析该题依赖。解析失败时需补包，避免把缺包的目录当成可离线安装的依赖集。任务使用 `uv pip install` 或指定了 PyTorch 的 CPU 索引时，也会按脚本声明的版本解析。运行前可用独立的断网容器检查安装，不能把安装成功当成原题通过。
+
+- CPU 服务器上的 PyTorch 任务采用官方 Linux x86_64 CPU wheel，版本与各题声明的公开版本号对应。运行记录中应注明 `+cpu` 构建类型。
+- MobileSAM 的 wheel 来自判题脚本指定的提交 `34bbbfdface3c18e5221aa7de6032d7220c6c6a1`。把 `mobile_sam-1.0-py3-none-any.whl` 和 `mobile_sam.pt` 一同放进该题的依赖目录。判题时只替换匹配的 Git 安装来源和权重下载地址。
+- `ocaml.git` 和 `fasttext.git` 是本地裸仓库，打包时核对版本和 Git 对象完整性，只保存对象、引用和浅克隆边界。仅在对应题的判题进程里重定向指定仓库的 URL。fastText 的上游脚本未固定提交，本缓存锁定 `1142dc4c4ecbc19cc16eee5cdd28472e689267e6`。
+- 对会在测试中另行运行 `uv sync` 的项目，判题工具的离线选项只对外层 `uvx` 生效。Agent 自己的项目依赖、模型输出或运行中访问的外部服务不属于判题缓存。
+
 ## 目录与恢复
 
 搜索在 `runs/evolution/<run>/`，模拟在 `runs/demo/<run>/`，测试在 `runs/evaluation/<run>/<split>/`。正式运行不要将这些目录共享给提案模型。

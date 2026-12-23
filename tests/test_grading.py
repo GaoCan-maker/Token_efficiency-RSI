@@ -1,6 +1,9 @@
 """Scoring and staging failures use local fixtures and never call a provider."""
 
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,8 +12,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from harbor.verifier.verifier import Verifier
 
-from infra import grading
-from infra.verifier import CachedVerifier, options
+from infra import grading, pack_grader
+from infra.verifier import PREPARE, CachedVerifier, options
 from rsi.search import Run
 from rsi.storage import GradingError
 
@@ -65,8 +68,57 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
 
     def test_no_offline_flag_for_partial_set(self):
         self.assertNotIn("UV_OFFLINE", options({"python": "ok"}, "/tmp/x"))
-        self.assertEqual(options({"python": "ok", "wheels": "ok"}, "/tmp/x")["UV_OFFLINE"], "1")
+        full = {"python": "ok", "wheels": "ok", "installer": "ok"}
+        self.assertEqual(options(full, "/tmp/x")["UV_OFFLINE"], "1")
         self.assertNotIn("GIT_CONFIG_COUNT", options({"wheels": "ok"}, "/tmp/x"))
+
+    def test_nested_project_sync_does_not_inherit_tool_index(self):
+        env = options({"python": "ok", "wheels": "ok"}, "/tmp/stage")
+        self.assertNotIn("UV_OFFLINE", env)
+        self.assertNotIn("UV_NO_INDEX", env)
+        self.assertEqual(env["BASH_ENV"], "/tmp/stage/cache.bash")
+
+    def test_only_designated_git_url_redirected(self):
+        for name, remote in (
+            ("fasttext", "facebookresearch/fastText.git"),
+            ("ocaml", "sadiqj/ocaml/"),
+        ):
+            env = options({name: "ok"}, "/tmp/check")
+            self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+            self.assertEqual(env["GIT_CONFIG_VALUE_0"], "https://github.com/" + remote)
+            self.assertEqual(env["GIT_CONFIG_KEY_0"], "url./tmp/check/repo.git.insteadOf")
+
+    def test_stage_before_grader_installs_git(self):
+        (self.base / "repo.git").mkdir()
+        binary = self.base / "bin"
+        binary.mkdir()
+        (binary / "mkdir").symlink_to(shutil.which("mkdir"))
+        subprocess.run(
+            ["/bin/bash", "-c", PREPARE, "stage", str(self.base)],
+            env={**os.environ, "PATH": str(binary)},
+            check=True,
+        )
+        self.assertTrue((self.base / "repo.git/refs").is_dir())
+
+    def test_private_wheels_do_not_silently_fall_back_to_network(self):
+        (self.base / "packages/tasks/demo").mkdir(parents=True)
+        with patch(
+            "infra.pack_grader.subprocess.run",
+            return_value=SimpleNamespace(returncode=1, stderr="missing"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Unresolved private wheels"):
+                pack_grader.wheels(self.base, "uv pip install pytest==8.4.1", "3.12", "demo")
+
+    def test_unrecognized_sam_revision_rejected(self):
+        with self.assertRaisesRegex(ValueError, "MobileSAM source changed"):
+            pack_grader.wheels(self.base, "uvx -w pytest==8.4.1", "3.11", "sam-cell-seg")
+
+    def test_incomplete_wheel_archive_rejected(self):
+        (self.base / "packages/tasks/demo").mkdir(parents=True)
+        resolution = SimpleNamespace(returncode=0, stdout="torch==2.7.1+cpu\n")
+        with patch("infra.pack_grader.subprocess.run", return_value=resolution):
+            with self.assertRaisesRegex(ValueError, "Missing resolved wheels"):
+                pack_grader.wheels(self.base, "uvx -w torch==2.7.1", "3.13", "demo")
 
     async def test_only_bootstrap_retried(self):
         self.log.write_text(

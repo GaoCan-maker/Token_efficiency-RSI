@@ -18,6 +18,12 @@ PYTHONS = {
 }
 INSTALLER = "8402ab80d2ef54d7044a71ea4e4e1e8db3b20c87c7bffbc30bff59f1e80ebbd5"
 PYKNOTID = "441c807dbec2ee32e1da572e24e58d52a4eb7afa"
+REPOS = {
+    "fix-ocaml-gc": ("ocaml", "356d558bf89552ed9229253ec4135c691234f060"),
+    "train-fasttext": ("fasttext", "1142dc4c4ecbc19cc16eee5cdd28472e689267e6"),
+}
+SAM_COMMIT = "34bbbfdface3c18e5221aa7de6032d7220c6c6a1"
+SAM_WEIGHT = "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f"
 BUILT = {}
 
 
@@ -42,16 +48,42 @@ def pack(files):
     return result
 
 
-def wheels(src, script, version):
+def repository(src, name, commit):
+    """Keep just local objects and refs, never host Git config, credentials or hooks."""
+    repo = src / (name + ".git")
+    git = ["git", "--git-dir=" + str(repo)]
+    if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != commit:
+        raise ValueError(f"unexpected {name} revision")
+    subprocess.run([*git, "fsck", "--no-dangling"], check=True)
+    files = {n: repo / n for n in ("HEAD", "packed-refs", "shallow") if (repo / n).is_file()}
+    for folder in ("refs", "objects"):
+        for p in (repo / folder).rglob("*"):
+            rel = p.relative_to(repo).as_posix()
+            if p.is_file() and not rel.startswith("objects/info/"):
+                files[rel] = p
+    return pack({"repo.git/" + n: p for n, p in files.items()})
+
+
+def wheels(src, script, version, task_name):
     pins = re.findall(r"(?:-w |--with )(\S+)", script)
-    pip = re.findall(r"^pip install (.+)", script, re.M)
+    pip = re.findall(r"^(?:uv )?pip install (.+)", script, re.M)
+    if task_name == "sam-cell-seg":
+        ref = "git+https://github.com/ChaoningZhang/MobileSAM.git@${COMMIT_HASH}"
+        if f"COMMIT_HASH='{SAM_COMMIT}'" not in script or ref not in pins:
+            raise ValueError("MobileSAM source changed")
+        pins[pins.index(ref)] = "mobile-sam==1.0"
     if not pins and len(pip) == 1:
         pins = [p for p in pip[0].split() if not p.startswith("-")]
     if not pins or not all(re.fullmatch(r"[\w.-]+==[\w.]+", p) for p in pins):
         return None
-    if "--index " in script or "uv pip " in script:
+    private = src / "packages/tasks" / task_name
+    if "--index " in script and not private.is_dir():
         return None
-    dirs = [src / "packages/core", src / "packages" / ("cp" + version.replace(".", ""))]
+    dirs = (
+        [private]
+        if private.is_dir()
+        else [src / "packages/core", src / "packages" / ("cp" + version.replace(".", ""))]
+    )
     dirs = [p for p in dirs if p.is_dir()]
     cmd = [
         str(src / "uv"),
@@ -70,15 +102,28 @@ def wheels(src, script, version):
     proc = subprocess.run(
         [*cmd, "-"], input="\n".join(pins) + "\n", capture_output=True, text=True, timeout=60
     )
+    if proc.returncode and private.is_dir():
+        raise ValueError(f"Unresolved private wheels for {task_name}: {proc.stderr[-500:]}")
     if proc.returncode:
         return None
     resolved = set(proc.stdout.strip().lower().replace("_", "-").splitlines())
     files = {}
+    packed = set()
     for directory in dirs:
         for p in directory.glob("*.whl"):
             name, v, *_ = p.name.split("-")
-            if (name + "==" + v).lower().replace("_", "-") in resolved:
+            key = (name + "==" + v).lower().replace("_", "-")
+            if key in resolved:
+                packed.add(key)
                 files["wheels/" + p.name] = p
+    if resolved != packed:
+        raise ValueError(f"Missing resolved wheels for {task_name}: {resolved - packed}")
+    if task_name == "sam-cell-seg":
+        if "wheels/mobile_sam-1.0-py3-none-any.whl" not in files:
+            raise ValueError("Missing pinned MobileSAM wheel")
+        if digest(private / "mobile_sam.pt") != SAM_WEIGHT:
+            raise ValueError("MobileSAM weights changed")
+        files["mobile_sam.pt"] = private / "mobile_sam.pt"
     return pack(files) if files else None
 
 
@@ -123,8 +168,11 @@ def profile(src, task):
         result["python"] = pack({"cpython-" + full + "-linux-x86_64-gnu.tgz": archive})
     elif base.startswith("python:"):
         version = ".".join(base.split(":")[1].split("-")[0].split(".")[:2])
-    if wheel := wheels(src, script, version):
+    if wheel := wheels(src, script, version, task.name):
         result["wheels"] = wheel
+    if task.name in REPOS:
+        name, commit = REPOS[task.name]
+        result[name] = repository(src, name, commit)
     if task.name == "build-cython-ext":
         repo = src / "pinned.git"
         git = ["git", "--git-dir=" + str(repo)]
