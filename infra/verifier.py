@@ -129,6 +129,35 @@ def options(profile, dest):
     return env
 
 
+async def ensure_verifier_cwd(environment, logs):
+    """Check the image workdir after handoff, before running any grader commands."""
+    probe = await environment.exec(command=":", user="root")
+    if not probe.return_code:
+        return
+    error = f"{probe.stderr or ''}\n{probe.stdout or ''}"
+    if not (
+        "OCI runtime exec failed" in error
+        and 'chdir to cwd ("/app") set in config.json failed: no such file or directory' in error
+    ):
+        raise RuntimeError(f"verifier workdir probe failed: {error[-500:]}")
+
+    # Only an empty directory may be recreated. Never follow a link, replace
+    # a file, restore the original task inputs or re-run the agent.
+    repair = await environment.exec(
+        command="test ! -L /app && test ! -e /app && /bin/mkdir -m 0755 -- /app",
+        cwd="/",
+        user="root",
+    )
+    if repair.return_code:
+        raise RuntimeError("could not safely recreate missing verifier workdir /app")
+    check = await environment.exec(command='test "$PWD" = /app', user="root")
+    if check.return_code:
+        raise RuntimeError("verifier workdir /app still unavailable after mkdir")
+    (logs / "workdir-recovery.txt").write_text(
+        "Docker could not enter /app. Recreated empty /app after agent exit.\n"
+    )
+
+
 async def stage(environment, profile, dest):
     async def run(command):
         result = await environment.exec(command=command, user="root")
@@ -162,16 +191,18 @@ class CachedVerifier(Verifier):
         profile = self.pinned_profile
         if profile is None:
             profile = manifest().get(name)
-        if not profile:
-            return await super().verify()
-        if digest(script) != profile["script"]:
+        if profile and digest(script) != profile["script"]:
             raise ValueError("verifier cache mismatch: " + name)
         logs = self.trial_paths.verifier_dir
         logs.mkdir(parents=True, exist_ok=True)
+        if not profile:
+            await ensure_verifier_cwd(self.environment, logs)
+            return await super().verify()
         # Retry only the setup. No agent call, test or scored trial is replayed here.
         for n in range(3):
             dest = "/tmp/he-grader-" + secrets.token_hex(12)
             try:
+                await ensure_verifier_cwd(self.environment, logs)
                 await stage(self.environment, profile, dest)
                 break
             except (OSError, RuntimeError) as exc:

@@ -36,9 +36,16 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch("infra.verifier.asyncio.sleep", new_callable=AsyncMock))
         self.verify = self.enterContext(patch.object(Verifier, "verify", new_callable=AsyncMock))
         self.verify.return_value = SimpleNamespace(rewards={"reward": 0})
+        self.ready = SimpleNamespace(return_code=0, stderr="", stdout="")
+        self.missing = SimpleNamespace(
+            return_code=126,
+            stderr='OCI runtime exec failed: exec failed: unable to start container process: chdir to cwd ("/app") set in config.json failed: no such file or directory',
+            stdout="",
+        )
+        self.execute = AsyncMock(return_value=self.ready)
         self.obj = CachedVerifier(
             task=SimpleNamespace(paths=SimpleNamespace(tests_dir=self.tests)),
-            environment=object(),
+            environment=SimpleNamespace(exec=self.execute),
             trial_paths=SimpleNamespace(trial_dir=self.base, verifier_dir=self.folder),
         )
 
@@ -140,6 +147,45 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         with patch("infra.pack_grader.subprocess.run", return_value=resolution):
             with self.assertRaisesRegex(ValueError, "Missing resolved wheels"):
                 pack_grader.wheels(self.base, "uvx -w torch==2.7.1", "3.13", "demo")
+
+    async def test_missing_workdir_before_staging(self):
+        self.execute.side_effect = [self.missing, self.ready, self.ready]
+        self.assertEqual((await self.obj.verify()).rewards["reward"], 0)
+        repair = self.execute.await_args_list[1].kwargs
+        self.assertEqual(repair["cwd"], "/")
+        self.assertIn("test ! -L /app", repair["command"])
+        self.assertIn("/bin/mkdir -m 0755 -- /app", repair["command"])
+        self.assertNotIn("cwd", self.execute.await_args_list[2].kwargs)
+        self.assertTrue((self.folder / "workdir-recovery.txt").is_file())
+        self.stage.assert_awaited_once()
+        self.verify.assert_awaited_once()
+
+    async def test_no_cache_also_checks_workdir(self):
+        self.obj.pinned_profile = {}
+        self.execute.side_effect = [self.missing, self.ready, self.ready]
+        await self.obj.verify()
+        self.assertEqual(self.execute.await_count, 3)
+        self.stage.assert_not_awaited()
+        self.verify.assert_awaited_once()
+
+    async def test_unrelated_error_cannot_trigger_restore(self):
+        self.execute.return_value = SimpleNamespace(
+            return_code=126, stderr=self.missing.stderr.replace("/app", "/other"), stdout=""
+        )
+        with self.assertRaisesRegex(RuntimeError, "workdir probe failed"):
+            await self.obj.verify()
+        self.assertTrue(all(a.kwargs["command"] == ":" for a in self.execute.await_args_list))
+        self.stage.assert_not_awaited()
+        self.verify.assert_not_awaited()
+
+    async def test_unsafe_or_failed_repair_never_scores(self):
+        self.obj.pinned_profile = {}
+        for sequence in ([self.missing, self.missing], [self.missing, self.ready, self.missing]):
+            self.execute.side_effect = sequence
+            with self.assertRaisesRegex(RuntimeError, "workdir /app"):
+                await self.obj.verify()
+        self.verify.assert_not_awaited()
+        self.assertFalse((self.folder / "workdir-recovery.txt").exists())
 
     async def test_only_bootstrap_retried(self):
         self.log.write_text(
