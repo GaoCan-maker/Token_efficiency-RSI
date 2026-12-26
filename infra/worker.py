@@ -74,7 +74,7 @@ async def run():
     logs.mkdir()
     agent = Terminus2(
         logs_dir=logs,
-        model_name="openai/deepseek-flash",
+        model_name="openai/" + sys.argv[sys.argv.index("--model") + 1],
         base_url="http://127.0.0.1:1/v1",
         record_terminal_session=False,
     )

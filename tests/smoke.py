@@ -15,6 +15,10 @@ from rsi.storage import Ledger, encode
 def local(key, req):
     assert req["model"] == "deepseek-flash"
     assert req["thinking"] == {"type": "enabled"} and req["reasoning_effort"] == "high"
+    return fixture_reply(req["model"])
+
+
+def fixture_reply(model):
     content = encode(
         dict(
             analysis="local",
@@ -25,7 +29,7 @@ def local(key, req):
     )
     return dict(
         id="smoke",
-        model="deepseek-flash",
+        model=model,
         object="chat.completion",
         choices=[
             dict(index=0, message=dict(role="assistant", content=content), finish_reason="stop")

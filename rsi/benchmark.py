@@ -16,7 +16,8 @@ from infra.grading import (
 )
 from infra.staging import offline_copy
 
-from .model import MODEL
+from .model import MODEL, QWEN
+from .parallel import interruptible, task_memory
 from .storage import GradingError, encode, read, tree
 
 
@@ -54,6 +55,7 @@ def text(s, n):
 class Job:
     def __init__(self, client, key, stage, source, directory):
         self.client, self.key, self.stage = client, key, stage
+        self.model = QWEN if getattr(client, "model", None) == QWEN else MODEL
         self.source, self.dir = source, directory
         self.inputs = self.outputs = self.cached = self.calls = 0
         self.error = None
@@ -135,7 +137,7 @@ async def _trial(job, source, env, v, name):
         task={"path": source},
         trial_name=name,
         trials_dir=job.dir.resolve(),
-        agent={"import_path": "rsi.bridge:IsolatedTerminus", "model_name": "openai/" + MODEL},
+        agent={"import_path": "rsi.bridge:IsolatedTerminus", "model_name": "openai/" + job.model},
         environment=env,
         verifier=v,
     )
@@ -188,11 +190,13 @@ async def _trial(job, source, env, v, name):
 
 
 class Benchmark:
-    @staticmethod
-    def validate(base):
+    def reservation(self, task):
+        return task_memory(self.tasks[task]["path"])
+
+    def validate(self, base):
         from .bridge import validate
 
-        validate(base)
+        validate(base, model=getattr(self.client, "model", MODEL))
 
     def __init__(self, client, split="tb89", retry=False):
         reap_abandoned()
@@ -227,7 +231,7 @@ class Benchmark:
             print(f"[{stage}] {key}, attempt {index + 1}", flush=True)
             job = Job(self.client, f"{key}/{index}", stage, base, dest)
             try:
-                reward, trial = asyncio.run(run_trial(job, src, self.env, verifier))
+                reward, trial = asyncio.run(interruptible(run_trial(job, src, self.env, verifier)))
                 break
             except GradingError as exc:
                 (dest / "verifier-error.txt").write_text(str(exc), encoding="utf8")

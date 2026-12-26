@@ -1,6 +1,6 @@
 # Token-efficient harness evolution
 
-从同一份 Terminus-2 出发，研究能否减少进化中的 Token 消耗，同时保留未见任务上的性能。自研方法、Meta-Harness、AHE 共用 Harbor 执行器、DeepSeek 官方接口和用量记录。仓库不含密钥、基准题目、参考答案、运行日志或实验成绩。
+从同一份 Terminus-2 出发，研究能否减少进化中的 Token 消耗，同时保留未见任务上的性能。自研方法、Meta-Harness、AHE 共用 Harbor 执行器和用量记录。仓库不含密钥、基准题目、参考答案、运行日志或实验成绩。
 
 ## 先用模拟题运行
 
@@ -9,8 +9,8 @@
 ```bash
 python -m unittest discover -s tests -v
 python -m rsi ours --run demo-01 --demo
-python -m rsi meta --run demo-meta --rounds 3 --demo
-python -m rsi ahe --run demo-ahe --rounds 3 --demo
+python -m rsi meta --run demo-meta --rounds 3 --qwen-executor --demo
+python -m rsi ahe --run demo-ahe --rounds 3 --qwen-executor --demo
 python -m rsi ours --run plan-01
 ```
 
@@ -26,7 +26,7 @@ python -m rsi ours --run plan-01
 
 三种方法默认使用 10 轮，每次提案只提交一个候选，可包含多处修改。Meta-Harness 在初始版 H0 全测结束后再迭代 10 轮。AHE 的第 1 轮就评测 H0，第 2 至 10 轮最多评测 9 个新版。自研方法在 H0 后最多尝试 10 个候选，满足停滞条件时提前结束。
 
-三种方法在搜索时默认每题跑两次。AHE 的 Agent Debugger 只部分开源，这里用 DeepSeek 读取轨迹摘录并给出诊断。详见 [实现差异和对照测试](docs/baselines.md)。
+**双模型基线**使用 `--qwen-executor` 选择 Qwen4-35B-A3B 执行任务，DeepSeek Flash 提案并负责 AHE 诊断。两者均开启思考。每个版本默认每题一次，Meta-Harness 和 AHE 各最多同时执行两题，两个进程[共享 24 GiB 任务预算](docs/operations.md#并行与记账)。不带此选项时沿用单模型串行配置，默认每题两次。详见[实现差异和对照测试](docs/baselines.md)。
 
 ## 自研方法的一轮
 

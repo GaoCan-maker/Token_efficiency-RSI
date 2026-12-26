@@ -48,7 +48,11 @@ async def _docker(*args, lock_fd=None):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         pass_fds=() if lock_fd is None else (lock_fd,),
-        env={k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"},
+        env={
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY")
+        },
     )
     try:
         stdout, stderr = await proc.communicate()

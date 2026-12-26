@@ -6,6 +6,9 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 
@@ -65,20 +68,35 @@ def write(path, data, locked=False):
     os.replace(f.name, path)
 
 
+def serialized(fn):
+    """Keep a SQLite transaction on one thread. Never hold this lock during HTTP."""
+
+    @wraps(fn)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return guarded
+
+
 class Ledger:
     def __init__(self, path, limit=None):
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise ValueError("positive budget required")
         self.limit = limit
+        self._lock = threading.RLock()
+        self._active = set()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("""CREATE TABLE IF NOT EXISTS calls (
             k TEXT PRIMARY KEY, stage TEXT, request TEXT, response TEXT,
             input INT, output INT, cached INT, model TEXT, request_id TEXT, reasoning INT)""")
         if "reasoning" not in {r[1] for r in self.db.execute("PRAGMA table_info(calls)")}:
             self.db.execute("ALTER TABLE calls ADD COLUMN reasoning INT")
+        self.db.execute("CREATE INDEX IF NOT EXISTS pending_calls ON calls(k) WHERE input IS NULL")
         self.db.commit()
 
     @property
+    @serialized
     def total(self):
         return self.db.execute("SELECT coalesce(sum(input+output),0) FROM calls").fetchone()[0]
 
@@ -86,6 +104,7 @@ class Ledger:
     def exhausted(self):
         return self.limit is not None and self.total >= self.limit
 
+    @serialized
     def usage(self):
         # Both cached and reasoning are subsets, already counted in input and output.
         rows = self.db.execute("""SELECT stage,count(*),sum(input),sum(output),sum(cached),
@@ -96,9 +115,27 @@ class Ledger:
             for s, n, i, o, c, r in rows
         }
 
+    @serialized
     def pending(self):
-        return [r[0] for r in self.db.execute("SELECT k FROM calls WHERE input IS NULL")]
+        """Unresolved charges only. A process restart loses the in-memory active set."""
+        return [
+            k
+            for (k,) in self.db.execute("SELECT k FROM calls WHERE input IS NULL")
+            if k not in self._active
+        ]
 
+    @contextmanager
+    def in_flight(self, k, stage, request):
+        with self._lock:
+            self.start(k, stage, request)
+            self._active.add(k)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active.remove(k)
+
+    @serialized
     def recorded(self, k, request):
         rec = self.db.execute("SELECT request,response,input FROM calls WHERE k=?", (k,)).fetchone()
         if rec is None:
@@ -109,7 +146,10 @@ class Ledger:
             raise RuntimeError(f"Unconfirmed API usage: {k}. Reconcile before retry.")
         return json.loads(rec[1])
 
+    @serialized
     def start(self, k, stage, request):
+        if k in self._active or (self._active and self.limit is not None):
+            raise RuntimeError("duplicate call or concurrent budgeted request")
         if self.pending():
             raise RuntimeError("Unconfirmed API usage, see pending calls")
         if self.exhausted:
@@ -120,6 +160,7 @@ class Ledger:
                 (k, stage, fingerprint(request)),
             )
 
+    @serialized
     def finish(self, k, reply):
         u = reply["usage"]
         i, o = u["prompt_tokens"], u["completion_tokens"]
@@ -144,6 +185,7 @@ class Ledger:
             if row.rowcount != 1:
                 raise RuntimeError("unregistered or already charged call")
 
+    @serialized
     def cancel_unbilled(self, k):
         with self.db:
             self.db.execute("DELETE FROM calls WHERE k=? AND input IS NULL", (k,))

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .edits import Versions, files, propose
 from .model import InvalidAction
+from .parallel import SLOTS, HostPool, dispatch
 from .sampling import (
     SEARCH_REPEATS,
     TARGET_COST_FRACTION,
@@ -128,8 +129,10 @@ class Run:
         rows = {}
         deferred = {}
         consecutive = 0
-        for i in sorted(tasks):
+
+        def execute(i):
             trials = []
+            fresh = False
             for rep in range(self.cfg["repeats"]):
                 d = self.root / "results" / version / slug(i) / str(rep)
                 d.mkdir(parents=True, exist_ok=True)
@@ -144,28 +147,52 @@ class Run:
                         if getattr(self.executor, "split", None) != "tb89" or self.ledger.pending():
                             raise
                         # Save all other valid receipts, but never rank incomplete results.
-                        deferred[key] = str(exc)
                         write(d / "unscored.json", dict(key=key, error=str(exc)))
                         print(f"[unscored] {key}: {exc}", flush=True)
-                        consecutive += 1
-                        if consecutive >= 2:
-                            raise GradingError(
-                                f"Successive grading failures: {list(deferred)}"
-                            ) from exc
-                        break
+                        return trials, fresh, (key, exc)
                     if t["reward"] not in (0, 1) or t["tokens"] < 0:
                         raise ValueError("invalid measurement")
                     write(p, t, locked=True)
                     if (d / "unscored.json").exists():
                         write(d / "unscored.json", read(d / "unscored.json") | {"resolved": True})
-                    consecutive = 0
+                    fresh = True
                 trials.append(read(p))
+            return trials, fresh, None
+
+        def collect(i, result):
+            nonlocal consecutive
+            trials, fresh, failure = result
+            if fresh:
+                consecutive = 0
+            if failure:
+                key, exc = failure
+                deferred[key] = str(exc)
+                consecutive += 1
+                if consecutive >= 2:
+                    raise GradingError(f"Successive grading failures: {list(deferred)}") from exc
             rows[i] = trials
+
+        if self.cfg.get("task_parallelism") == SLOTS and stage in ("initial", "full"):
+            demo = self.cfg["mode"] == "demo"
+            pool = HostPool(self.cfg["method"], self.root / ".slots" if demo else None)
+            weights = {}
+            for i in sorted(tasks):
+                folder = self.root / "results" / version / slug(i)
+                if all(
+                    (folder / str(r) / "receipt.json").is_file() for r in range(self.cfg["repeats"])
+                ):
+                    collect(i, execute(i))
+                else:
+                    weights[i] = 4096 if demo else self.executor.reservation(i)
+            dispatch(pool, weights, execute, collect)
+        else:
+            for i in sorted(tasks):
+                collect(i, execute(i))
         if deferred:
             raise GradingError(
                 f"Scoring paused before selection. Inspect unscored attempts: {list(deferred)}"
             )
-        return rows
+        return {i: rows[i] for i in sorted(tasks)}
 
     def measured(self, v):
         result = {}

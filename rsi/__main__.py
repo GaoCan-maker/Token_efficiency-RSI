@@ -8,7 +8,17 @@ from pathlib import Path
 from . import demo
 from .baselines import AHE, MetaHarness
 from .credentials import KeyUnavailable
-from .model import MAX_COMPLETION_TOKENS, MODEL, REASONING_EFFORT, THINKING, URL, Client
+from .model import (
+    MAX_COMPLETION_TOKENS,
+    MODEL,
+    QWEN,
+    QWEN_URL,
+    REASONING_EFFORT,
+    THINKING,
+    URL,
+    Client,
+)
+from .parallel import POOL_MIB, SLOTS, WORKER_MIB
 from .sampling import SEARCH_REPEATS
 from .search import MAX_ROUNDS, Run, Serial, brief, scores
 from .storage import Ledger, encode, fingerprint, read, slug, tree, write
@@ -47,14 +57,34 @@ def search_settings(method, rounds, repeats):
 
 
 def config(args):
-    repeats = args.repeats or SEARCH_REPEATS
+    mixed = getattr(args, "qwen_executor", False)
+    repeats = args.repeats or (1 if mixed else SEARCH_REPEATS)
     if not 1 <= args.batch_size <= 32:
         raise ValueError("batch size must be in 1..32")
-    return search_settings(args.method, args.rounds, repeats) | dict(
+    cfg = search_settings(args.method, args.rounds, repeats) | dict(
         seed=args.seed,
         batch_size=args.batch_size,
         mode="demo" if args.demo else "real",
     )
+    if mixed:
+        cfg.update(
+            task_parallelism=SLOTS,
+            shared_memory_mib=POOL_MIB,
+            worker_memory_mib=WORKER_MIB,
+            executor_model=QWEN,
+            executor_endpoint=QWEN_URL,
+            executor_thinking=True,
+            proposer_model=MODEL,
+        )
+    return cfg
+
+
+def executor_client(cfg, client, transport=None):
+    if "executor_model" not in cfg:
+        return client
+    if (cfg["executor_model"], cfg["executor_endpoint"]) != (QWEN, QWEN_URL):
+        raise ValueError("unexpected task provider")
+    return Client(client.ledger, transport, model=QWEN)
 
 
 def lock_file(root):
@@ -84,14 +114,14 @@ def run_search(root, cfg, transport=None, retry=False):
         ledger = Ledger(root / "ledger.sqlite")
         if cfg["mode"] == "demo":
             client = Client(ledger, transport or demo.reply)
-            backend = demo.Fixture(client)
+            backend = demo.Fixture(executor_client(cfg, client, transport or demo.reply))
             seed = demo.seed(root / "toy-seed")
             split = fingerprint(backend.tasks)
         else:
             from .benchmark import Benchmark
 
             client = Client(ledger, transport)
-            backend = Benchmark(client, "tb89", retry)
+            backend = Benchmark(executor_client(cfg, client, transport), "tb89", retry)
             cfg = cfg | {"grader_cache": fingerprint(backend.grader_cache)}
             seed = Path("harnesses/H0/agent_impl")
             if tree(seed) != read("locks/seed.json")["sha256"]:
@@ -114,6 +144,7 @@ def assess(root, args):
     if tree(source) != final["sha256"]:
         raise ValueError("frozen version changed")
     dest = Path("runs/evaluation") / slug(args.run) / args.split
+    executor = cfg.get("executor_model", MODEL)
     with lock_file(dest):
         write(
             dest / "input.json",
@@ -123,15 +154,15 @@ def assess(root, args):
                 repeats=1,
                 budget=args.budget,
                 runner=build_id(),
-                model=MODEL,
+                model=executor,
                 max_tokens=MAX_COMPLETION_TOKENS,
                 thinking=THINKING,
-                reasoning_effort=REASONING_EFFORT,
+                reasoning_effort=None if executor == QWEN else REASONING_EFFORT,
             ),
             locked=True,
         )
         ledger = Ledger(dest / "ledger.sqlite", args.budget)
-        client = Client(ledger)
+        client = Client(ledger, model=executor)
         backend = Benchmark(client, args.split, args.retry_invalid)
         evaluation = Run(dest, cfg | dict(repeats=1), client, backend, source)
         try:
@@ -210,6 +241,11 @@ def main():
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument(
+        "--qwen-executor",
+        action="store_true",
+        help="Meta/AHE: Qwen4 executor on DashScope Beijing, DeepSeek proposer; default one trial per task",
+    )
+    p.add_argument(
         "--repeats",
         type=int,
         choices=[1, 2],
@@ -221,6 +257,8 @@ def main():
     group.add_argument("--demo", action="store_true")
     group.add_argument("--execute", action="store_true")
     args = p.parse_args()
+    if args.qwen_executor and args.method not in ("meta", "ahe"):
+        p.error("--qwen-executor is for meta/ahe only. Evaluation inherits the frozen model.")
     test = args.method == "assess"
     if test != bool(args.split) or (args.method in ("audit", "assess") and args.demo):
         p.error("only assess requires --split. Audit and assess accept frozen real runs only")

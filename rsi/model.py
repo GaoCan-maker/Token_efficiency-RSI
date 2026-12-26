@@ -1,46 +1,94 @@
-"""DeepSeek official Chat Completions. One provider and one cost meter for all roles."""
+"""Host-only Chat Completions clients. Separate role credentials and a shared ledger."""
 
 import json
 
-from .credentials import deepseek_key
+from .credentials import dashscope_key, deepseek_key
 from .storage import BudgetStop, encode
 
 URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-flash"
+QWEN = "qwen4-35b-a3b"
+QWEN_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 THINKING = "enabled"
 REASONING_EFFORT = "high"
 MAX_COMPLETION_TOKENS = 32768
 
 
+def qwen_response(lines):
+    """Read a single text choice. Require a final usage chunk before charging."""
+    text = []
+    usage = finish = ident = None
+    model = QWEN
+    for line in lines:
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        chunk = json.loads(payload)
+        if chunk.get("error"):
+            raise RuntimeError("DashScope returned a stream error")
+        ident = chunk.get("id") or ident
+        model = chunk.get("model") or model
+        usage = chunk.get("usage") or usage
+        for choice in chunk.get("choices") or []:
+            text.append((choice.get("delta") or {}).get("content") or "")
+            finish = choice.get("finish_reason") or finish
+    if not usage or not finish:
+        raise RuntimeError("Incomplete DashScope response; check pending usage")
+    return dict(
+        id=ident,
+        model=model,
+        usage=usage,
+        object="chat.completion",
+        choices=[
+            dict(
+                index=0, finish_reason=finish, message=dict(role="assistant", content="".join(text))
+            )
+        ],
+    )
+
+
 class Client:
-    def __init__(self, ledger, transport=None):
+    def __init__(self, ledger, transport=None, *, model=MODEL):
+        if model not in (MODEL, QWEN):
+            raise ValueError("unknown provider model")
+        self.model = model
         self.ledger = ledger
-        self._api_key = deepseek_key() if transport is None else None
+        key = dashscope_key if model == QWEN else deepseek_key
+        self._api_key = key() if transport is None else None
         self.transport = transport or self._send
 
     def _send(self, key, body):
         import httpx
 
-        reply = httpx.post(
-            URL,
+        options = dict(
             json=body,
             headers={"Authorization": "Bearer " + self._api_key},
             timeout=httpx.Timeout(600, connect=30),
             follow_redirects=False,
             trust_env=False,
         )
+        if self.model == QWEN:
+            with httpx.stream("POST", QWEN_URL, **options) as reply:
+                reply.raise_for_status()
+                return qwen_response(reply.iter_lines())
+        reply = httpx.post(URL, **options)
         reply.raise_for_status()
         return reply.json()
 
     def call(self, key, stage, messages, structured=False):
         req = {
-            "model": MODEL,
+            "model": self.model,
             "messages": messages,
             "stream": False,
             "thinking": {"type": THINKING},
             "reasoning_effort": REASONING_EFFORT,
             "max_tokens": MAX_COMPLETION_TOKENS,
         }
+        if self.model == QWEN:
+            del req["thinking"], req["reasoning_effort"]
+            req.update(enable_thinking=True, stream=True, stream_options={"include_usage": True})
         if structured:
             req["response_format"] = {"type": "json_object"}
         saved = self.ledger.recorded(key, req)
@@ -53,9 +101,12 @@ class Client:
             allowance = remaining - len(encode(messages).encode()) - 64 * len(messages) - 256
             if allowance < 512:
                 raise BudgetStop
-        self.ledger.start(key, stage, req)
+        with self.ledger.in_flight(key, stage, req):
+            return self._request(key, {**req, "max_tokens": min(req["max_tokens"], allowance)})
+
+    def _request(self, key, body):
         try:
-            result = self.transport(key, {**req, "max_tokens": min(req["max_tokens"], allowance)})
+            result = self.transport(key, body)
         except Exception as exc:
             # Only definitive pre-inference rejections may be retried without reconciliation.
             if getattr(getattr(exc, "response", None), "status_code", None) in (

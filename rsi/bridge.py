@@ -18,13 +18,14 @@ from infra.cleanup import trial_resources, worker_label
 from infra.runtime import ensure_tmux
 
 from .benchmark import RETRY_DELAYS, EnvironmentSetupError
-from .model import InvalidAction
+from .model import MODEL, InvalidAction
+from .parallel import WORKER_MIB
 from .storage import encode, read, write
 
 ACTIVE = ContextVar("active_trial")
 
 
-def command(name, source):
+def command(name, source, model=MODEL):
     python = Path(sys.base_prefix).resolve()
     deps = Path(sysconfig.get_paths()["purelib"]).resolve()
     script = Path(__file__).resolve().parents[1] / "infra/worker.py"
@@ -51,7 +52,7 @@ def command(name, source):
         "--pids-limit",
         "128",
         "--memory",
-        "2g",
+        f"{WORKER_MIB}m",
         "--cpus",
         "1",
         "--tmpfs",
@@ -78,16 +79,18 @@ def command(name, source):
         "/python/bin/python3.12",
         "-u",
         "/worker.py",
+        "--model",
+        model,
     ]
 
 
-def _validate_once(source, log):
+def _validate_once(source, log, model=MODEL):
     """Keep Docker startup and shutdown delays out of the import verdict."""
     name = "rsi-validate-" + uuid.uuid4().hex[:16]
     with (
         trial_resources(),
         subprocess.Popen(
-            command(name, source) + ["--validate"],
+            command(name, source, model) + ["--validate"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=log,
@@ -114,12 +117,12 @@ def _validate_once(source, log):
         raise InvalidAction("candidate failed the isolated import check, see preflight.log")
 
 
-def validate(source):
+def validate(source, model=MODEL):
     """Exercise import and constructor without providing a task, network or API."""
     with (source.parent / "preflight.log").open("ab", buffering=0) as log:
         for n in range(len(RETRY_DELAYS) + 1):
             try:
-                return _validate_once(source, log)
+                return _validate_once(source, log, model)
             except EnvironmentSetupError as exc:
                 log.write(f"\n{exc}\n".encode())
                 if n == len(RETRY_DELAYS):
@@ -154,7 +157,7 @@ class IsolatedTerminus(BaseAgent):
         name = "rsi-worker-" + uuid.uuid4().hex[:16]
         with (job.dir / "worker.log").open("wb") as err:
             process = await asyncio.create_subprocess_exec(
-                *command(name, job.source),
+                *command(name, job.source, job.model),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=err,
