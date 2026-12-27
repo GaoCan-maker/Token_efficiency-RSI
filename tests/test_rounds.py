@@ -30,7 +30,7 @@ class Protocol(unittest.TestCase):
         return json.loads(out.getvalue().splitlines()[-1])
 
     def test_preview_and_guards(self):
-        for name, k, num in [("ours", 2, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
+        for name, k, num in [("ours", 1, 10), ("meta", 2, 10), ("ahe", 2, 9)]:
             cfg_preview = self.cli(name)
             self.assertEqual(cfg_preview["mode"], "preview")
             self.assertEqual(cfg_preview["rounds"], 10)
@@ -47,7 +47,12 @@ class Protocol(unittest.TestCase):
                 self.cli(name, "--rounds", "11")
         self.assertEqual(self.cli("audit", "--budget", "987654")["budget"], 987654)
         self.assertEqual(self.cli("audit")["repeats"], 2)
-        for name in ("ours", "random", "full", "no-stop", "audit"):
+        self.assertEqual(self.cli("ours", "--qwen-executor", "--repeats", "1"), self.cli("ours"))
+        ours = self.cli("ours")
+        self.assertEqual(ours["task_parallelism"], 2)
+        self.assertEqual(ours["executor_model"], "qwen4-35b-a3b")
+        self.assertEqual(ours["proposer_model"], "deepseek-flash")
+        for name in ("random", "full", "no-stop", "audit"):
             self.assertEqual(self.cli(name)["repeats"], 2)
             with self.assertRaises(SystemExit):
                 self.cli(name, "--repeats", "1")

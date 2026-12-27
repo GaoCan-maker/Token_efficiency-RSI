@@ -1,15 +1,15 @@
 """Post-search false rejection analysis. Never feed audit observations back to a search."""
 
 from .edits import Versions
-from .sampling import SEARCH_REPEATS, estimate
+from .sampling import estimate
 from .search import Run, scores
 from .storage import fingerprint, read, slug, write
 
 
 def audit(root, dest, cfg, client, backend):
     """Reuse sampled receipts verbatim and evaluate only their missing complement."""
-    if cfg["method"] not in ("ours", "no-stop", "random") or cfg["repeats"] != SEARCH_REPEATS:
-        raise ValueError("audit requires a two-attempt screening policy")
+    if cfg["method"] not in ("ours", "no-stop", "random") or cfg["repeats"] not in (1, 2):
+        raise ValueError("audit requires a supported screening policy")
     state = read(root / "state.json")
     final = read(root / "final.json")
     if (

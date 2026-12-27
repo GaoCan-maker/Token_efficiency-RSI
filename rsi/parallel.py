@@ -1,4 +1,4 @@
-"""Host-local admission control for independent trials, shared by both baselines."""
+"""Host-local admission control for independent trials across search methods."""
 
 import asyncio
 import fcntl
@@ -12,11 +12,25 @@ from pathlib import Path
 
 from infra.cleanup import ROOT
 
-METHODS = ("meta", "ahe")
+BASELINES = ("meta", "ahe")
+METHODS = (*BASELINES, "ours")
 SLOTS = 2
 POOL_MIB = 24 * 1024
 WORKER_MIB = 2048
 STOP = ContextVar("trial_stop", default=None)
+
+
+def legacy_active(root):
+    """Old controllers can see only the original four slots. Check actual run locks."""
+    for lock in (root.parents[2] / "runs/evolution").glob("*/run.lock"):
+        if (lock.parent / "three-way-pool").exists():
+            continue
+        with lock.open("rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    return False
 
 
 def task_memory(path):
@@ -38,11 +52,17 @@ class HostPool:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def reserve(self, waiting):
-        """Pick the first task that fits across both runs. Only locked files count."""
+        """Pick the first task that fits. Only locked files count."""
         with (self.root / "admission.lock").open("a") as gate, ExitStack() as files:
             fcntl.flock(gate, fcntl.LOCK_EX)
             available = POOL_MIB
             slot = None
+            compat = (
+                self.method == "ours"
+                and self.root == ROOT / "task-slots"
+                and legacy_active(self.root)
+            )
+            mirror = None
             for method in METHODS:
                 for i in range(SLOTS):
                     f = (self.root / f"{method}-{i}").open("a+")
@@ -52,24 +72,33 @@ class HostPool:
                         with f:
                             f.seek(0)
                             weight = int(f.read())
-                            if not 0 < weight <= POOL_MIB:
+                            if not (0 < weight <= POOL_MIB or (method == "ours" and weight == 0)):
                                 raise ValueError("invalid occupied slot")
                             available -= weight
                     else:
                         if method == self.method and slot is None:
                             slot = f
                             files.callback(slot.close)
+                        elif compat and method in BASELINES and mirror is None:
+                            mirror = f
+                            files.callback(mirror.close)
                         else:
                             f.close()
-            if slot is not None:
+            if slot is not None and (not compat or mirror is not None):
                 for name, weight in waiting.items():
                     if weight <= available:
-                        slot.seek(0)
-                        slot.truncate()
-                        slot.write(str(weight))
-                        slot.flush()
-                        files.pop_all()
-                        return name, slot
+                        # During a rolling upgrade, charge an old visible slot and
+                        # use our own zero-cost lock only for the per-method cap.
+                        for handle, charge in [
+                            (slot, weight if not compat else 0),
+                            (mirror, weight),
+                        ]:
+                            if handle is not None:
+                                handle.seek(0)
+                                handle.truncate()
+                                handle.write(str(charge))
+                                handle.flush()
+                        return name, files.pop_all()
         return None
 
 

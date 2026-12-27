@@ -2,5 +2,14 @@
   {
     "previous": "c1924197dbd3be9c068c246674744ffb67435f8e7aff04dbd5104a82ba61e0ba",
     "current": "92b87f38b9a1949320f7b5c01c3eb4147d0e95703c8c9d165b543b0a503c1e25"
+  },
+  {
+    "previous": "c1924197dbd3be9c068c246674744ffb67435f8e7aff04dbd5104a82ba61e0ba",
+    "current": "86ab47557470ee1aac3d6d6c2751a2a86f9630357a739aeb3c7997d013ed5c5e"
+  },
+  {
+    "previous": "92b87f38b9a1949320f7b5c01c3eb4147d0e95703c8c9d165b543b0a503c1e25",
+    "current": "86ab47557470ee1aac3d6d6c2751a2a86f9630357a739aeb3c7997d013ed5c5e",
+    "scope": "baseline"
   }
 ]

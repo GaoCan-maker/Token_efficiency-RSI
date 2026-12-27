@@ -22,6 +22,15 @@ from .storage import BudgetStop, GradingError, encode, read, slug, tree, write
 
 MAX_ROUNDS = 10
 
+PREDICT_SINGLE = """Predict the outcome of ONE new run of the edited harness per task.
+You receive the parent run's binary reward, its trace summary and the code diff.
+Return JSON {"success_count_pmf":{"exact_id":[0.30,0.70]}} for EVERY supplied ID.
+The two probabilities in order are failure and success for the candidate, not the parent.
+Both must be in [0,1] and sum to one. Consider improvements, regressions and run-to-run
+variation even if the edit appears unrelated. near_edit lists previously executed Python
+lines touched by or adjacent to each edit. No overlap is inconclusive, especially for new
+paths, templates and initialization. Do not solve the tasks or recommend edits."""
+
 PREDICT = """For each task, predict how many of the edited harness's TWO new runs will succeed.
 You receive both observed parent attempts, their mean score, and the code diff. Consider
 the task goal, executed lines, commands, errors and trial-to-trial variation. Even an
@@ -69,10 +78,10 @@ def cost(rows):
     return sum(t["tokens"] for ts in rows.values() for t in ts)
 
 
-def prediction_input(base, trials, context):
-    """Keep both traces aligned to their own parent line coverage. Send the shared goal once."""
-    if len(trials) != SEARCH_REPEATS:
-        raise ValueError("prediction requires two parent attempts")
+def prediction_input(base, trials, context, repeats=SEARCH_REPEATS):
+    """Keep each trace aligned to its parent line coverage."""
+    if len(trials) != repeats or any(t["reward"] not in (0, 1) for t in trials):
+        raise ValueError("parent attempts do not match the prediction protocol")
     attempts = []
     for rep, t in enumerate(trials):
         evidence = dict(t["evidence"])
@@ -85,7 +94,7 @@ def prediction_input(base, trials, context):
         attempts.append(evidence | dict(repeat=rep, reward=t["reward"], near_edit=hits))
     return dict(
         goal=trials[0]["evidence"].get("goal", ""),
-        parent_score=sum(t["reward"] for t in trials) / SEARCH_REPEATS,
+        parent_score=sum(t["reward"] for t in trials) / repeats,
         attempts=attempts,
     )
 
@@ -172,7 +181,12 @@ class Run:
                     raise GradingError(f"Successive grading failures: {list(deferred)}") from exc
             rows[i] = trials
 
-        if self.cfg.get("task_parallelism") == SLOTS and stage in ("initial", "full"):
+        if self.cfg.get("task_parallelism") == SLOTS and stage in (
+            "initial",
+            "full",
+            "sample",
+            "complete",
+        ):
             demo = self.cfg["mode"] == "demo"
             pool = HostPool(self.cfg["method"], self.root / ".slots" if demo else None)
             weights = {}
@@ -238,6 +252,7 @@ class Run:
 
     def predict(self, label, before, diff):
         out = {}
+        repeats = self.cfg["repeats"]
         parent = self.state["current"]
         context = edit_context(self.versions.path(parent), self.versions.path(label))
         for start in range(0, len(self.tasks), self.cfg["batch_size"]):
@@ -247,17 +262,17 @@ class Run:
                 distributions = o["success_count_pmf"]
                 if not isinstance(distributions, dict) or set(distributions) != set(ids):
                     raise ValueError("IDs must match exactly")
-                return {i: normalize_distribution(distributions[i]) for i in ids}
+                return {i: normalize_distribution(distributions[i], repeats) for i in ids}
 
             batch = {
-                i: prediction_input(self.root / "results" / parent / i, before[i], context)
+                i: prediction_input(self.root / "results" / parent / i, before[i], context, repeats)
                 for i in ids
             }
             out.update(
                 self.client.json(
                     f"{label}/predict/{start}",
                     "predict",
-                    PREDICT,
+                    PREDICT_SINGLE if repeats == 1 else PREDICT,
                     dict(diff=diff, tasks=batch),
                     check,
                 )
@@ -356,11 +371,6 @@ class Run:
 
 
 class Serial(Run):
-    def __init__(self, directory, config, client, executor, seed):
-        if config["repeats"] != SEARCH_REPEATS:
-            raise ValueError("serial evolution requires two attempts per selected task")
-        super().__init__(directory, config, client, executor, seed)
-
     def should_stop(self):
         s = self.state
         return (
@@ -385,6 +395,7 @@ class Serial(Run):
             "Start only from the current official parent. Return a single coherent version.",
         )
         method = self.cfg["method"]
+        repeats = self.cfg["repeats"]
         info = dict(
             version=v,
             parent=current,
@@ -401,13 +412,13 @@ class Serial(Run):
                 pi = dict.fromkeys(self.tasks, TARGET_COST_FRACTION)
             else:
                 pmf = self.predict(v, prior, meta["diff"])
-                moments = {i: second_moment(old[i], pmf[i]) for i in self.tasks}
+                moments = {i: second_moment(old[i], pmf[i], repeats) for i in self.tasks}
                 w = weights(c, moments)
                 pi = design(c, moments)
             sample = draw(pi, f"{self.cfg['seed']}:{v}")
             plan = dict(
                 parent=current,
-                repeats=SEARCH_REPEATS,
+                repeats=repeats,
                 parent_scores=old,
                 cost=c,
                 success_count_pmf=pmf,
@@ -417,13 +428,15 @@ class Serial(Run):
                 sample=sample,
                 expected_sample_tokens=sum(c[i] * pi[i] for i in self.tasks),
             )
+            if repeats == 1:
+                plan["change_probability"] = moments
             write(self.root / "plans" / f"{v}.json", plan, locked=True)
             after = self.evaluate(v, sample, "sample")
             partial = scores(after)
             g = estimate(old, partial, pi)
             info.update(
                 sampled=len(sample),
-                sampled_rollouts=len(sample) * SEARCH_REPEATS,
+                sampled_rollouts=len(sample) * repeats,
                 gain_estimate=g,
                 pass_rate_gain_estimate=g / len(old),
                 improved_tasks=sum(partial[i] > old[i] for i in sample),

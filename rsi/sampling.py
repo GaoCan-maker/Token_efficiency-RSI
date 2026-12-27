@@ -14,23 +14,28 @@ def valid_score(value):
     return type(value) in (int, float) and value in SCORES
 
 
-def normalize_distribution(values):
-    """Index k means the candidate succeeds k times out of two. Allow rounding only."""
-    if not isinstance(values, list) or len(values) != len(SCORES):
-        raise ValueError("expected [p0,p1,p2] for each task")
+def normalize_distribution(values, repeats=SEARCH_REPEATS):
+    """Index k is the probability of k successes in the configured number of attempts."""
+    if repeats not in (1, 2) or not isinstance(values, list) or len(values) != repeats + 1:
+        raise ValueError(f"expected {repeats + 1} success-count probabilities for each task")
     if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in values):
         raise ValueError("probabilities must be numbers in [0,1]")
     total = math.fsum(values)
     if not math.isclose(total, 1.0, rel_tol=0, abs_tol=1e-3):
-        raise ValueError("p0+p1+p2 must equal one")
+        raise ValueError("probabilities must sum to one")
     return [x / total for x in values]
 
 
-def second_moment(parent_score, probabilities):
+def second_moment(parent_score, probabilities, repeats=SEARCH_REPEATS):
     """Predicted E[(B-A)^2 | observed A, evidence, edit] for the zero-change estimator."""
     if not valid_score(parent_score):
         raise ValueError("invalid parent score")
-    pmf = normalize_distribution(probabilities)
+    pmf = normalize_distribution(probabilities, repeats)
+    if repeats == 1:
+        if parent_score not in (0, 1):
+            raise ValueError("one attempt requires a binary parent score")
+        # For binary rewards the squared difference is exactly the flip indicator.
+        return pmf[1 - int(parent_score)]
     return math.fsum(p * (b - parent_score) ** 2 for b, p in zip(SCORES, pmf, strict=True))
 
 
@@ -38,7 +43,7 @@ def weights(costs: Mapping[str, int], moments: Mapping[str, float]):
     if not costs or costs.keys() != moments.keys():
         raise ValueError("missing cost or second moment")
     if any(type(c) is not int or c <= 0 for c in costs.values()):
-        raise ValueError("pair costs must be positive integer token counts")
+        raise ValueError("task costs must be positive integer token counts")
     if any(type(x) not in (float, int) or not 0 <= x <= 1 for x in moments.values()):
         raise ValueError("invalid second moment")
     return {i: math.sqrt(max(moments[i], MIN_SECOND_MOMENT) / costs[i]) for i in sorted(costs)}
@@ -77,7 +82,7 @@ def estimate(before, sampled, pi):
     if before.keys() != pi.keys() or not sampled.keys() <= before.keys():
         raise ValueError("unknown or missing task")
     if not all(valid_score(x) for x in [*before.values(), *sampled.values()]):
-        raise ValueError("expected two-attempt scores in {0, 0.5, 1}")
+        raise ValueError("expected scores in {0, 0.5, 1}")
     if not all(type(p) in (int, float) and 0 < p <= 1 for p in pi.values()):
         raise ValueError("invalid inclusion probability")
     return math.fsum((sampled[i] - before[i]) / pi[i] for i in sorted(sampled))

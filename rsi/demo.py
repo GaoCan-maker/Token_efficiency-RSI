@@ -43,7 +43,9 @@ def reply(key, body):
         if "/predict/" in key:
             obj = {
                 "success_count_pmf": {
-                    i: ([0.05, 0, 0.95] if not v["parent_score"] else [0.01, 0, 0.99])
+                    i: ([0.05, 0.95] if not v["parent_score"] else [0.01, 0.99])
+                    if len(v["attempts"]) == 1
+                    else ([0.05, 0, 0.95] if not v["parent_score"] else [0.01, 0, 0.99])
                     for i, v in data["tasks"].items()
                 }
             }

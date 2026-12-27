@@ -38,8 +38,8 @@ def search_settings(method, rounds, repeats):
         raise ValueError(f"expected 1..{MAX_ROUNDS} rounds")
     if type(repeats) is not int or repeats not in (1, 2):
         raise ValueError("repeats must be 1 or 2")
-    if METHODS[method] is Serial and repeats != SEARCH_REPEATS:
-        raise ValueError("serial evolution requires two attempts per selected task")
+    if method in ("random", "full", "no-stop") and repeats != SEARCH_REPEATS:
+        raise ValueError("legacy ablations use two attempts per selected task")
     initial = METHODS[method].count_initial
     return dict(
         method=method,
@@ -57,7 +57,7 @@ def search_settings(method, rounds, repeats):
 
 
 def config(args):
-    mixed = getattr(args, "qwen_executor", False)
+    mixed = args.method == "ours" or getattr(args, "qwen_executor", False)
     repeats = args.repeats or (1 if mixed else SEARCH_REPEATS)
     if not 1 <= args.batch_size <= 32:
         raise ValueError("batch size must be in 1..32")
@@ -117,15 +117,24 @@ def bind_runner(root, cfg, retry):
         write(path, cfg, locked=True)
         return
     old = previous.get("runner")
-    pair = dict(previous=old, current=cfg["runner"])
+    current = effective_runner(root, previous)
+    pair = dict(previous=current, current=cfg["runner"])
+    allowed = read(Path(__file__).with_name("runner_upgrades.json"))
     if not (
         previous == (cfg | {"runner": old})
         and cfg["mode"] == "real"
         and cfg["method"] in ("meta", "ahe")
         and cfg.get("executor_model") == QWEN
-        and pair in read(Path(__file__).with_name("runner_upgrades.json"))
     ):
         raise ValueError("incompatible runner or search configuration")
+    if current == cfg["runner"]:
+        return
+    # Existing baseline checkpoints retain the original H0 migration record.
+    if (pair | {"scope": "baseline"}) in allowed:
+        write(root / "baseline-upgrade.json", pair | {"config": fingerprint(previous)}, locked=True)
+        return
+    if pair not in allowed or marker.exists():
+        raise ValueError("unreviewed runner upgrade")
     if not marker.exists() and (
         not retry or (root / "state.json").exists() or (root / "final.json").exists()
     ):
@@ -134,15 +143,24 @@ def bind_runner(root, cfg, retry):
 
 
 def effective_runner(root, cfg):
-    marker = root / "runner-upgrade.json"
-    if not marker.exists():
-        return cfg["runner"]
-    pair = dict(previous=cfg["runner"], current=build_id())
-    if pair not in read(Path(__file__).with_name("runner_upgrades.json")) or read(marker) != (
-        pair | {"config": fingerprint(cfg)}
+    runner = cfg["runner"]
+    for name, scope in (
+        ("runner-upgrade.json", {}),
+        ("baseline-upgrade.json", {"scope": "baseline"}),
     ):
-        raise ValueError("runner upgrade record mismatch")
-    return pair["current"]
+        marker = root / name
+        if not marker.exists():
+            continue
+        entry = read(marker)
+        pair = dict(previous=runner, current=entry["current"])
+        if (
+            cfg["method"] not in ("meta", "ahe")
+            or (pair | scope) not in read(Path(__file__).with_name("runner_upgrades.json"))
+            or entry != (pair | {"config": fingerprint(cfg)})
+        ):
+            raise ValueError("runner upgrade record mismatch")
+        runner = pair["current"]
+    return runner
 
 
 def run_search(root, cfg, transport=None, retry=False):
@@ -168,6 +186,8 @@ def run_search(root, cfg, transport=None, retry=False):
             split = read("locks/splits.json")["tb89"]
         cfg = cfg | dict(search_hash=split, seed_hash=tree(seed), runner=build_id())
         bind_runner(root, cfg, retry)
+        if cfg.get("task_parallelism") == SLOTS and cfg["mode"] == "real":
+            (root / "three-way-pool").touch()
         return METHODS[cfg["method"]](root, cfg, client, backend, seed).start()
 
 
@@ -176,7 +196,15 @@ def assess(root, args):
 
     final = read(root / "final.json")
     cfg = read(root / "config.json")
-    if cfg["mode"] != "real" or effective_runner(root, cfg) != build_id():
+    runner = effective_runner(root, cfg)
+    compatibility = dict(previous=runner, current=build_id(), scope="baseline")
+    if cfg["mode"] != "real" or (
+        runner != build_id()
+        and not (
+            cfg["method"] in ("meta", "ahe")
+            and compatibility in read(Path(__file__).with_name("runner_upgrades.json"))
+        )
+    ):
         raise ValueError("not a matching production run")
     v = final["version"]
     source = root / "frozen" / slug(v) / "agent_impl"
@@ -235,6 +263,7 @@ def run_audit(root, args):
     if tree(root / "frozen" / slug(final["version"]) / "agent_impl") != final["sha256"]:
         raise ValueError("frozen version changed")
     dest = Path("runs/audit") / slug(args.run)
+    executor = cfg.get("executor_model", MODEL)
     with lock_file(dest):
         write(
             dest / "input.json",
@@ -243,15 +272,16 @@ def run_audit(root, args):
                 config_hash=fingerprint(cfg),
                 state_hash=fingerprint(read(root / "state.json")),
                 repeats=cfg["repeats"],
+                model=executor,
                 max_tokens=MAX_COMPLETION_TOKENS,
                 budget=args.budget,
                 thinking=THINKING,
-                reasoning_effort=REASONING_EFFORT,
+                reasoning_effort=None if executor == QWEN else REASONING_EFFORT,
             ),
             locked=True,
         )
         ledger = Ledger(dest / "ledger.sqlite", args.budget)
-        client = Client(ledger)
+        client = Client(ledger, model=executor)
         try:
             backend = Benchmark(client, "tb89", args.retry_invalid)
             return audit(root, dest, cfg, client, backend)
@@ -282,13 +312,13 @@ def main():
     p.add_argument(
         "--qwen-executor",
         action="store_true",
-        help="Meta/AHE: Qwen4 executor on DashScope Beijing, DeepSeek proposer; default one trial per task",
+        help="Qwen4 execution with DeepSeek proposing, enabled by default for ours",
     )
     p.add_argument(
         "--repeats",
         type=int,
         choices=[1, 2],
-        help="Two runs per search task. Meta/AHE can also use one for diagnostics.",
+        help="Runs per selected task. Qwen4 defaults to one.",
     )
     p.add_argument("--split", choices=["terminal100", "deep113"])
     p.add_argument("--retry-invalid", action="store_true")
@@ -296,15 +326,15 @@ def main():
     group.add_argument("--demo", action="store_true")
     group.add_argument("--execute", action="store_true")
     args = p.parse_args()
-    if args.qwen_executor and args.method not in ("meta", "ahe"):
-        p.error("--qwen-executor is for meta/ahe only. Evaluation inherits the frozen model.")
+    if args.qwen_executor and args.method not in ("meta", "ahe", "ours"):
+        p.error("--qwen-executor is for ours/meta/ahe. Evaluation inherits the frozen model.")
     test = args.method == "assess"
     if test != bool(args.split) or (args.method in ("audit", "assess") and args.demo):
         p.error("only assess requires --split. Audit and assess accept frozen real runs only")
     if test and args.repeats == 2:
         p.error("held-out evaluation uses one trial per task")
-    if args.repeats == 1 and (args.method == "audit" or METHODS.get(args.method) is Serial):
-        p.error("serial evolution and audit use two trials per task")
+    if args.repeats == 1 and args.method in ("audit", "random", "full", "no-stop"):
+        p.error("audit inherits the search protocol and legacy ablations use two trials")
     search = args.method in METHODS
     if search and args.budget is not None:
         p.error("evolution uses --rounds. --budget is only accepted for assess and audit")
