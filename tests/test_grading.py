@@ -1,5 +1,6 @@
 """Scoring and staging failures use local fixtures and never call a provider."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -79,6 +80,42 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         full = {"python": "ok", "wheels": "ok", "installer": "ok"}
         self.assertEqual(options(full, "/tmp/x")["UV_OFFLINE"], "1")
         self.assertNotIn("GIT_CONFIG_COUNT", options({"wheels": "ok"}, "/tmp/x"))
+
+    def test_contended_dpkg_uses_private_tools_and_checks_them(self):
+        (self.base / "apt").mkdir()
+        (self.base / "apt/curl.deb").touch()
+        (self.base / "install.sh").write_text("fixture")
+        subprocess.run(["bash", "-c", PREPARE, "prepare", str(self.base)], check=True)
+        tools = self.base / "tools"
+        tools.mkdir()
+        for name, cmd in {
+            "apt-get": "exit 100",
+            "dpkg-deb": 'mkdir -p "$3/usr/bin" && cp "$HE_STAGE/tools/curl" "$HE_STAGE/tools/ffmpeg" "$3/usr/bin/"',
+            "curl": "exit 0",
+            "ffmpeg": 'test "$FF_OK" = yes',
+        }.items():
+            tool = tools / name
+            tool.write_text("#!/bin/sh\n" + cmd + "\n")
+            tool.chmod(0o755)
+        env = (
+            os.environ
+            | options({"installer": "ok", "apt": "ok"}, str(self.base))
+            | dict(PATH=f"{tools}:/usr/bin:/bin")
+        )
+        for good in ("yes", "no"):
+            result = subprocess.run(
+                ["bash", "-c", "apt-get install -y curl ffmpeg libsm6 libxext6; command -v ffmpeg"],
+                env=env | dict(FF_OK=good),
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("private packages", result.stderr)
+            if good == "yes":
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("/unpacked/usr/bin/ffmpeg", result.stdout)
+            else:
+                self.assertEqual(result.returncode, 100)
+                self.assertEqual(result.stdout, "")
 
     def test_nested_project_sync_does_not_inherit_tool_index(self):
         env = options({"python": "ok", "wheels": "ok"}, "/tmp/stage")
@@ -198,6 +235,27 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.verify.await_count, 2)
         self.assertTrue((self.folder / "bootstrap-0.txt").is_file())
         self.stage.assert_awaited_once()
+
+    async def test_cancelled_verifier_saves_bounded_partial_log_without_reward(self):
+        self.verify.side_effect = asyncio.CancelledError()
+        self.execute.side_effect = [
+            self.ready,
+            SimpleNamespace(stdout="a" * 9000 + "pytest", stderr=""),
+        ]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.obj.verify()
+        partial = (self.folder / "interrupted.txt").read_text()
+        self.assertTrue(partial.endswith("pytest"))
+        self.assertEqual(len(partial), 8192)
+        self.assertFalse((self.folder / "reward.txt").exists())
+        self.verify.assert_awaited_once()
+
+    async def test_cancelled_verifier_missing_output_does_not_mask_cancellation(self):
+        self.verify.side_effect = asyncio.CancelledError()
+        self.execute.side_effect = [self.ready, RuntimeError("unavailable")]
+        with self.assertRaises(asyncio.CancelledError):
+            await self.obj.verify()
+        self.verify.assert_awaited_once()
 
     async def test_valid_zero_kept(self):
         self.log.write_text("test session starts\nFAILED assertion")

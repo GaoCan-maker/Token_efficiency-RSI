@@ -106,6 +106,45 @@ def build_id():
     )
 
 
+def bind_runner(root, cfg, retry):
+    """Allow only reviewed pairs. Keep the original config immutable and record the transition."""
+    path = root / "config.json"
+    marker = root / "runner-upgrade.json"
+    previous = read(path) if path.exists() else cfg
+    if previous == cfg:
+        if marker.exists():
+            raise ValueError("refusing to downgrade a migrated run")
+        write(path, cfg, locked=True)
+        return
+    old = previous.get("runner")
+    pair = dict(previous=old, current=cfg["runner"])
+    if not (
+        previous == (cfg | {"runner": old})
+        and cfg["mode"] == "real"
+        and cfg["method"] in ("meta", "ahe")
+        and cfg.get("executor_model") == QWEN
+        and pair in read(Path(__file__).with_name("runner_upgrades.json"))
+    ):
+        raise ValueError("incompatible runner or search configuration")
+    if not marker.exists() and (
+        not retry or (root / "state.json").exists() or (root / "final.json").exists()
+    ):
+        raise ValueError("runner upgrade requires an explicit retry on incomplete H0")
+    write(marker, pair | {"config": fingerprint(previous)}, locked=True)
+
+
+def effective_runner(root, cfg):
+    marker = root / "runner-upgrade.json"
+    if not marker.exists():
+        return cfg["runner"]
+    pair = dict(previous=cfg["runner"], current=build_id())
+    if pair not in read(Path(__file__).with_name("runner_upgrades.json")) or read(marker) != (
+        pair | {"config": fingerprint(cfg)}
+    ):
+        raise ValueError("runner upgrade record mismatch")
+    return pair["current"]
+
+
 def run_search(root, cfg, transport=None, retry=False):
     if cfg.get("budget") is not None:
         raise ValueError("search uses --rounds. Token budgets apply only to assess and audit")
@@ -128,7 +167,7 @@ def run_search(root, cfg, transport=None, retry=False):
                 raise ValueError("H0 drift")
             split = read("locks/splits.json")["tb89"]
         cfg = cfg | dict(search_hash=split, seed_hash=tree(seed), runner=build_id())
-        write(root / "config.json", cfg, locked=True)
+        bind_runner(root, cfg, retry)
         return METHODS[cfg["method"]](root, cfg, client, backend, seed).start()
 
 
@@ -137,7 +176,7 @@ def assess(root, args):
 
     final = read(root / "final.json")
     cfg = read(root / "config.json")
-    if cfg["mode"] != "real" or cfg["runner"] != build_id():
+    if cfg["mode"] != "real" or effective_runner(root, cfg) != build_id():
         raise ValueError("not a matching production run")
     v = final["version"]
     source = root / "frozen" / slug(v) / "agent_impl"

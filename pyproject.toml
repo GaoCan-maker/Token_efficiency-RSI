@@ -16,6 +16,7 @@ packages = ["rsi", "infra"]
 
 [tool.setuptools.package-data]
 infra = ["offline.yaml"]
+rsi = ["runner_upgrades.json"]
 
 [tool.ruff]
 line-length = 100

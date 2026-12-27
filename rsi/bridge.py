@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -23,6 +24,19 @@ from .parallel import WORKER_MIB
 from .storage import encode, read, write
 
 ACTIVE = ContextVar("active_trial")
+
+
+def lost_terminal(cmd, result):
+    """Match tmux's own failed send, never arbitrary shell output."""
+    if not cmd.startswith("tmux send-keys -t terminus-2 -- ") or result.return_code != 1:
+        return False
+    error = (result.stderr or result.stdout or "").strip()
+    return bool(
+        re.fullmatch(
+            r"no server running on /tmp/tmux-\d+/default|can't find pane: terminus-2|can't find session: terminus-2",
+            error,
+        )
+    )
 
 
 def command(name, source, model=MODEL):
@@ -171,9 +185,17 @@ class IsolatedTerminus(BaseAgent):
             try:
                 await send(dict(default_user=environment.default_user, task=instruction))
                 n = 0
+                closed = False
                 while True:
                     line = await process.stdout.readline()
                     if not line:
+                        if closed and job.calls:
+                            # The task container survives the terminal. Let Harbor grade
+                            # its actual files without giving the model an extra attempt.
+                            job.errors.append("tmux session ended during task execution")
+                            job.record("terminal_closed", reason=job.errors[-1])
+                            write(job.dir / "lines.json", job.paths)
+                            break
                         raise RuntimeError("Worker failed. Inspect worker.log")
                     msg = json.loads(line)
                     op = msg["op"]
@@ -197,8 +219,10 @@ class IsolatedTerminus(BaseAgent):
                             command=cmd, timeout_sec=timeout, user=environment.default_user
                         )
                         value = result.model_dump()
+                        closed = lost_terminal(cmd, result)
                         job.record("shell", command=cmd, **value)
                     elif op == "model":
+                        closed = False
                         data = messages(msg["messages"])
                         # Single trusted transport. Never forward authorization or a URL from the worker.
                         value = await job.infer(data)

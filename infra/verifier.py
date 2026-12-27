@@ -42,13 +42,42 @@ Dir::Etc::sourcelist "$PWD/sources.list";
 Dir::Etc::sourceparts "-";
 Dir::State::lists "$PWD/lists";
 Acquire::Languages "none";
+DPkg::Lock::Timeout "30";
 EOF
 fi
 if [ -f install.sh ] || [ -d wheels ]; then
     cat > cache.bash <<'EOF'
+# A previous process in the task container may still own dpkg, or have
+# interrupted it. Never remove locks, kill processes or configure pending packages.
+if [ -d "$HE_STAGE/apt" ]; then
+    he_unpack_tools() {
+        local pkg prefix="$HE_STAGE/unpacked" lib="$HE_STAGE/unpacked/usr/lib/x86_64-linux-gnu"
+        echo "grader: using private packages from verified local cache" >&2
+        mkdir -p "$prefix" || return 1
+        for pkg in "$HE_STAGE"/apt/*.deb; do
+            dpkg-deb -x "$pkg" "$prefix" || return 1
+        done
+        export PATH="$prefix/usr/bin:$PATH"
+        export LD_LIBRARY_PATH="$lib:$lib/pulseaudio:$lib/blas:$lib/lapack:$prefix/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        curl --version >/dev/null || return 1
+        if [ "$#" -gt 3 ]; then
+            ffmpeg -version >/dev/null || return 1
+        fi
+    }
+    apt-get() {
+        local rc
+        command apt-get "$@" && return 0 || rc=$?
+        case "$*" in
+            'install -y curl'|'install -y curl ffmpeg libsm6 libxext6')
+                # A non-errexit test.sh would otherwise continue with missing libraries.
+                he_unpack_tools "$@" || exit "$rc" ;;
+            *) return "$rc" ;;
+        esac
+    }
+fi
 curl() {
     if [ "$#" = 2 ] && [ "$2" = https://astral.sh/uv/0.9.5/install.sh ]; then
-        command curl "$1" "file://$HE_STAGE/install.sh"
+        cat "$HE_STAGE/install.sh"
     elif [ "$#" = 4 ] && [ "$1" = -L ] && [ "$2" = -o ] && [ "$3" = mobile_sam.pt ] &&
         [ "$4" = https://github.com/ChaoningZhang/MobileSAM/raw/master/weights/mobile_sam.pt ]; then
         command curl -L -o "$3" "file://$HE_STAGE/mobile_sam.pt"
@@ -101,8 +130,10 @@ def options(profile, dest):
         env.update(BASH_ENV=dest + "/cache.bash", HE_STAGE=dest)
     if "apt" in profile:
         env["APT_CONFIG"] = dest + "/apt.conf"
+        env["DEBIAN_FRONTEND"] = "noninteractive"
     if "regression" in profile:
         env["PYTHONPATH"] = dest + "/fixture"
+        env["PYTHONUNBUFFERED"] = "1"
     if "python" in profile:
         env["UV_PYTHON_INSTALL_DIR"] = dest + "/python"
     if "wheels" in profile:
@@ -185,6 +216,26 @@ class CachedVerifier(Verifier):
         super().__init__(**kwargs)
         self.pinned_profile = pinned_profile
 
+    async def _grade(self, logs):
+        try:
+            return await super().verify()
+        except asyncio.CancelledError:
+            # Harbor normally copies the verifier log only after the command returns.
+            # Preserve a bounded diagnostic before the container is torn down.
+            try:
+                async with asyncio.timeout(4):
+                    partial = await self.environment.exec(
+                        command="tail -c 8192 /logs/verifier/test-stdout.txt",
+                        user="root",
+                        timeout_sec=3,
+                    )
+                (logs / "interrupted.txt").write_text(
+                    (partial.stdout or partial.stderr or "No output available")[-8192:]
+                )
+            except Exception as exc:
+                self.logger.debug("Could not collect partial grader output: %s", type(exc).__name__)
+            raise
+
     async def verify(self):
         script = self.task.paths.tests_dir / "test.sh"
         name = script.parent.parent.name
@@ -197,7 +248,7 @@ class CachedVerifier(Verifier):
         logs.mkdir(parents=True, exist_ok=True)
         if not profile:
             await ensure_verifier_cwd(self.environment, logs)
-            return await super().verify()
+            return await self._grade(logs)
         # Retry only the setup. No agent call, test or scored trial is replayed here.
         for n in range(3):
             dest = "/tmp/he-grader-" + secrets.token_hex(12)
@@ -213,7 +264,7 @@ class CachedVerifier(Verifier):
         self.override_env.update(options(profile, dest))
         (logs / "staging.txt").write_text(" ".join(sorted(profile)) + "\n")
         for n in range(3):
-            result = await super().verify()
+            result = await self._grade(logs)
             if result.rewards.get("reward") != 0:
                 return result
             reason = dependency_failure(self.trial_paths.trial_dir)
