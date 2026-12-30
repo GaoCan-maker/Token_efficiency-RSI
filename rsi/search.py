@@ -8,6 +8,7 @@ from .history import GUIDANCE, proposal_history, save_round
 from .model import JSON_ATTEMPTS, InvalidAction, decode_object, json_messages
 from .parallel import SLOTS, HostPool, dispatch
 from .sampling import (
+    OURS_COST_EXPONENT,
     SEARCH_REPEATS,
     TARGET_COST_FRACTION,
     design,
@@ -459,8 +460,9 @@ class Serial(Run):
                 failed = [i for i in self.tasks if pmf[i] is None]
                 known = {i: c[i] for i in self.tasks if pmf[i] is not None}
                 moments = {i: second_moment(old[i], pmf[i], repeats) for i in known}
-                w = weights(known, moments) if known else {}
-                pi = design(known, moments) if known else {}
+                alpha = OURS_COST_EXPONENT if method == "ours" else 0.5
+                w = weights(known, moments, alpha=alpha) if known else {}
+                pi = design(known, moments, alpha=alpha) if known else {}
                 # Allocate the same cost fraction to the missing subset. This preserves
                 # the total expected budget without inventing model probabilities.
                 for i in failed:
@@ -482,6 +484,8 @@ class Serial(Run):
                 sample=sample,
                 expected_sample_tokens=sum(c[i] * pi[i] for i in self.tasks),
             )
+            if method == "ours":
+                plan["cost_exponent"] = OURS_COST_EXPONENT
             if repeats == 1:
                 plan["change_probability"] = moments
             if failed:

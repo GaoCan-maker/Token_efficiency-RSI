@@ -8,6 +8,7 @@ SEARCH_REPEATS = 2
 SCORES = (0.0, 0.5, 1.0)
 MIN_SECOND_MOMENT = 0.01
 TARGET_COST_FRACTION = 0.40
+OURS_COST_EXPONENT = 0.1
 
 
 def valid_score(value):
@@ -39,14 +40,20 @@ def second_moment(parent_score, probabilities, repeats=SEARCH_REPEATS):
     return math.fsum(p * (b - parent_score) ** 2 for b, p in zip(SCORES, pmf, strict=True))
 
 
-def weights(costs: Mapping[str, int], moments: Mapping[str, float]):
+def weights(costs: Mapping[str, int], moments: Mapping[str, float], *, alpha=0.5):
+    if not 0 <= alpha <= 0.5:
+        raise ValueError("cost exponent must be in [0, 0.5]")
     if not costs or costs.keys() != moments.keys():
         raise ValueError("missing cost or second moment")
     if any(type(c) is not int or c <= 0 for c in costs.values()):
         raise ValueError("task costs must be positive integer token counts")
     if any(type(x) not in (float, int) or not 0 <= x <= 1 for x in moments.values()):
         raise ValueError("invalid second moment")
-    return {i: math.sqrt(max(moments[i], MIN_SECOND_MOMENT) / costs[i]) for i in sorted(costs)}
+    if alpha == 0.5:  # Preserve the original arithmetic for the legacy no-stop control.
+        return {i: math.sqrt(max(moments[i], MIN_SECOND_MOMENT) / costs[i]) for i in sorted(costs)}
+    return {
+        i: math.sqrt(max(moments[i], MIN_SECOND_MOMENT)) / costs[i] ** alpha for i in sorted(costs)
+    }
 
 
 def design(
@@ -54,10 +61,12 @@ def design(
     moments: Mapping[str, float],
     fraction=TARGET_COST_FRACTION,
     minimum=0.10,
+    *,
+    alpha=0.5,
 ):
     if not 0 < minimum <= fraction <= 1:
         raise ValueError("invalid sampling population or bounds")
-    w = weights(costs, moments)
+    w = weights(costs, moments, alpha=alpha)
     target = fraction * sum(costs.values())
 
     def inclusion(lam, i):

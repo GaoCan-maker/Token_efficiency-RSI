@@ -90,6 +90,26 @@ class Search(unittest.TestCase):
         log.__enter__()
         self.addCleanup(log.__exit__, None, None, None)
 
+    def test_ours_cost_exponent_affects_both_weights_and_probabilities(self):
+        def varied_cost(key, body):
+            reply = demo.reply(key, body)
+            if key.startswith("H0/toy-06/"):
+                reply["usage"]["prompt_tokens"] = 4450  # Twice the cost of toy-05.
+            return reply
+
+        for method, repeats, alpha in (("ours", 1, 0.1), ("ours", 2, 0.1), ("no-stop", 2, 0.5)):
+            root = self.root / f"{method}-{repeats}"
+            run_search(root, cfg(method, repeats=repeats, rounds=1), varied_cost)
+            plan = read(root / "plans/v0001.json")
+            if method == "ours":
+                self.assertEqual(plan["cost_exponent"], 0.1)
+            for task in ("toy-05", "toy-06"):
+                self.assertTrue(0.1 < plan["pi"][task] < 1)  # Compare unclipped probabilities.
+            for field in ("weight", "pi"):
+                values = plan[field]
+                self.assertAlmostEqual(values["toy-05"] / values["toy-06"], 2**alpha)
+            self.assertAlmostEqual(plan["expected_sample_tokens"], 0.4 * sum(plan["cost"].values()))
+
     def test_accept_screen_stop_resume(self):
         out = run_search(self.root, cfg())
         self.assertEqual(out["reason"], "stagnation")
