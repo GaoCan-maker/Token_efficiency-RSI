@@ -4,7 +4,8 @@ import difflib
 from pathlib import Path
 
 from .edits import Versions, files, propose
-from .model import InvalidAction
+from .history import GUIDANCE, proposal_history, save_round
+from .model import JSON_ATTEMPTS, InvalidAction, decode_object, json_messages
 from .parallel import SLOTS, HostPool, dispatch
 from .sampling import (
     SEARCH_REPEATS,
@@ -24,7 +25,6 @@ MAX_ROUNDS = 10
 
 PREDICT_SINGLE = """Predict the outcome of ONE new run of the edited harness per task.
 You receive the parent run's binary reward, its trace summary and the code diff.
-Return JSON {"success_count_pmf":{"exact_id":[0.30,0.70]}} for EVERY supplied ID.
 The two probabilities in order are failure and success for the candidate, not the parent.
 Both must be in [0,1] and sum to one. Consider improvements, regressions and run-to-run
 variation even if the edit appears unrelated. near_edit lists previously executed Python
@@ -35,13 +35,62 @@ PREDICT = """For each task, predict how many of the edited harness's TWO new run
 You receive both observed parent attempts, their mean score, and the code diff. Consider
 the task goal, executed lines, commands, errors and trial-to-trial variation. Even an
 unaffected task may change score by chance. Allow both improvements and regressions.
-Return JSON {"success_count_pmf":{"exact_id":[0.15,0.35,0.50]}} for EVERY supplied ID.
 In order, the three probabilities are for exactly zero, one, and two successes out of two
 new attempts. Each number must be in [0,1] and the three probabilities must sum to one.
 Predict the count directly. Do not assume the two outcomes are independent.
 Use only the given observations and diff. Do not solve tasks or recommend edits.
 near_edit lists previously executed Python lines touched by or adjacent to each edit.
 No overlap is inconclusive, especially for new paths, templates, and initialization."""
+
+
+def prediction_values(obj, ids, repeats):
+    """Extract valid, explicitly keyed predictions, never infer IDs by order."""
+    values = obj.get("success_count_pmf", obj)
+    if not isinstance(values, dict):
+        return {}
+    valid = {}
+    for task in ids:
+        value = values.get(task)
+        # Observed replies wrap either the whole map or each individual array.
+        if isinstance(value, dict) and set(value) == {"success_count_pmf"}:
+            value = value["success_count_pmf"]
+        if isinstance(value, dict) and set(value) == {"exact_id"}:
+            value = value["exact_id"]
+        try:
+            valid[task] = normalize_distribution(value, repeats)
+        except ValueError:
+            continue
+    return valid
+
+
+def predict_batch(client, key, diff, batch, repeats):
+    pending = dict(batch)
+    valid = {}
+    prompt = PREDICT_SINGLE if repeats == 1 else PREDICT
+    example = [0.30, 0.70] if repeats == 1 else [0.15, 0.35, 0.50]
+    for attempt in range(JSON_ATTEMPTS):
+        sample = encode({"success_count_pmf": {next(iter(pending)): example}})
+        instruction = (
+            prompt + "\nReturn one success_count_pmf object keyed by every supplied task ID. "
+            "Each ID maps directly to an array, with no extra wrappers. "
+            f"Example for the first ID (illustrative probabilities only): {sample}"
+        )
+        if attempt:
+            instruction += "\nOnly unresolved tasks are included. Correct the format for these IDs."
+        messages = json_messages(instruction, dict(diff=diff, tasks=pending))
+        # Transport failures and unconfirmed usage must propagate, never become fallbacks.
+        response = client.call(f"{key}/{attempt}", "predict", messages, structured=True)
+        try:
+            obj = decode_object(response["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        recovered = prediction_values(obj, pending, repeats)
+        valid.update(recovered)
+        for task in recovered:
+            del pending[task]
+        if not pending:
+            break
+    return {task: valid.get(task) for task in batch}
 
 
 def edit_context(parent, candidate):
@@ -258,25 +307,11 @@ class Run:
         for start in range(0, len(self.tasks), self.cfg["batch_size"]):
             ids = self.tasks[start : start + self.cfg["batch_size"]]
 
-            def check(o):
-                distributions = o["success_count_pmf"]
-                if not isinstance(distributions, dict) or set(distributions) != set(ids):
-                    raise ValueError("IDs must match exactly")
-                return {i: normalize_distribution(distributions[i], repeats) for i in ids}
-
             batch = {
                 i: prediction_input(self.root / "results" / parent / i, before[i], context, repeats)
                 for i in ids
             }
-            out.update(
-                self.client.json(
-                    f"{label}/predict/{start}",
-                    "predict",
-                    PREDICT_SINGLE if repeats == 1 else PREDICT,
-                    dict(diff=diff, tasks=batch),
-                    check,
-                )
-            )
+            out.update(predict_batch(self.client, f"{label}/predict/{start}", diff, batch, repeats))
         return out
 
     def checkpoint(self, state):
@@ -371,6 +406,11 @@ class Run:
 
 
 class Serial(Run):
+    def checkpoint(self, state):
+        if self.cfg["method"] == "ours" and state["history"]:
+            save_round(self.root, state["history"][-1], self.state["current"])
+        super().checkpoint(state)
+
     def should_stop(self):
         s = self.state
         return (
@@ -383,18 +423,21 @@ class Serial(Run):
         current = s["current"]
         prior = self.measured(current)
         old = scores(prior)
-        previous = s["history"][-1] if s["history"] else {}
-        summary = dict(
-            results=brief(prior),
-            previous_rejection=None if previous.get("status") == "accepted" else previous,
-        )
-        meta = self.candidate(
-            v,
-            [current],
-            summary,
-            "Start only from the current official parent. Return a single coherent version.",
-        )
         method = self.cfg["method"]
+        summary = dict(results=brief(prior))
+        instruction = (
+            "Start only from the current official parent. Return a single coherent version."
+        )
+        view = {}
+        if method == "ours":
+            summary["change_history"], view = proposal_history(self.root, s["history"])
+            instruction += GUIDANCE
+        else:
+            previous = s["history"][-1] if s["history"] else {}
+            summary["previous_rejection"] = (
+                None if previous.get("status") == "accepted" else previous
+            )
+        meta = self.candidate(v, [current], summary, instruction, more=view)
         repeats = self.cfg["repeats"]
         info = dict(
             version=v,
@@ -408,13 +451,24 @@ class Serial(Run):
         else:
             c = {i: sum(t["tokens"] for t in prior[i]) for i in self.tasks}
             pmf = moments = w = None
+            failed = []
             if method == "random":
                 pi = dict.fromkeys(self.tasks, TARGET_COST_FRACTION)
             else:
                 pmf = self.predict(v, prior, meta["diff"])
-                moments = {i: second_moment(old[i], pmf[i], repeats) for i in self.tasks}
-                w = weights(c, moments)
-                pi = design(c, moments)
+                failed = [i for i in self.tasks if pmf[i] is None]
+                known = {i: c[i] for i in self.tasks if pmf[i] is not None}
+                moments = {i: second_moment(old[i], pmf[i], repeats) for i in known}
+                w = weights(known, moments) if known else {}
+                pi = design(known, moments) if known else {}
+                # Allocate the same cost fraction to the missing subset. This preserves
+                # the total expected budget without inventing model probabilities.
+                for i in failed:
+                    pi[i] = TARGET_COST_FRACTION
+                    moments[i] = w[i] = None
+                if failed:
+                    info.update(prediction_status="prediction_failed", fallback_count=len(failed))
+                    print(f"[prediction_failed] {v}: fallback for {len(failed)} tasks", flush=True)
             sample = draw(pi, f"{self.cfg['seed']}:{v}")
             plan = dict(
                 parent=current,
@@ -430,6 +484,9 @@ class Serial(Run):
             )
             if repeats == 1:
                 plan["change_probability"] = moments
+            if failed:
+                plan["prediction_failed"] = failed
+                plan["fallback_probability"] = TARGET_COST_FRACTION
             write(self.root / "plans" / f"{v}.json", plan, locked=True)
             after = self.evaluate(v, sample, "sample")
             partial = scores(after)

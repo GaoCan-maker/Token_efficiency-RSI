@@ -135,6 +135,7 @@ def request(view, action):
 TOOLS = """Read files and propose a general improvement to a Terminus-2 agent.
 Use {"action":"grep","query":"literal","prefix":"optional path prefix"} or
 {"action":"read","path":"exact virtual path","offset":0} (offset in characters).
+Return one action per reply. The action field must be a string, never a nested object.
 At the end return {"action":"submit","parent":"version","reason":"brief hypothesis",
 "edits":[{"file":"relative/path.py","old":"literal unique text","new":"replacement"}]}.
 Paths for edits are relative to that parent's agent_impl directory, without version/code/.
@@ -182,6 +183,9 @@ def propose(client, key, view, parents, metadata, tasks, extra="", validate=None
         )
 
         def handle(obj):
+            # Accept an unambiguous extra envelope. Keep all path and edit checks.
+            if set(obj) == {"action"} and isinstance(obj["action"], dict):
+                obj = obj["action"]
             answer, page = parse(obj)
             if answer is None:
                 history.append(dict(action=obj, result=page))
